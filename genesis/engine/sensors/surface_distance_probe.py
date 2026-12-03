@@ -37,8 +37,6 @@ if TYPE_CHECKING:
     from genesis.engine.solvers.rigid.rigid_solver import RigidSolver
     from genesis.utils.ring_buffer import TensorRingBuffer
 
-    from .sensor_manager import SensorManager
-
 
 # The triangles of the chunks of a surface distance probe class
 CHUNK_TRIANGLES = Size("chunk_triangles")
@@ -248,10 +246,8 @@ class SurfaceDistanceProbeSensor(
 ):
     """Surface distance probe: distance and nearest point from probe positions to tracked mesh surfaces."""
 
-    def __init__(
-        self, options: SurfaceDistanceProbeOptions, idx: int, shared_context, shared_metadata, manager: "SensorManager"
-    ):
-        super().__init__(options, idx, shared_context, shared_metadata, manager)
+    def __init__(self, options: SurfaceDistanceProbeOptions):
+        super().__init__(options)
         self._nearest_points_slice: slice | None = None
 
     def _get_return_format(self) -> tuple[int, ...]:
@@ -267,7 +263,11 @@ class SurfaceDistanceProbeSensor(
     def build(self):
         super().build()
 
-        track_link_idx = np.asarray(self._options.track_link_idx, dtype=gs.np_int)
+        with gs.indices.scope(self._shared_metadata.solver), gs.indices.scope(self.entity):
+            tracked_links_idx = tuple(
+                dict.fromkeys(link.idx for selector in self._options.track_link_idx for link in selector.resolve())
+            )
+        track_link_idx = np.asarray(tracked_links_idx, dtype=gs.np_int)
         n_tracked = len(track_link_idx)
         start = (
             int(self._shared_metadata.track_link_flat.shape[0])

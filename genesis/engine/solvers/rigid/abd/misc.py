@@ -339,10 +339,15 @@ def kernel_init_dof_fields(
 ):
     n_dofs = dyn_state.dofs.ctrl_mode.shape[0]
     _B = dyn_state.dofs.ctrl_mode.shape[1]
+    # FIXME: quadrants#1181 - a static conditional expression compiles both branches, and shape[1] fails on unbatched
+    # info, so the batched size goes through a static if statement over three lines.
+    _B_info = 1
+    if qd.static(rigid_config.batch_dofs_info):
+        _B_info = dyn_info.dofs.invweight.shape[1]
 
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
-    for I_d in qd.grouped(dyn_info.dofs.invweight):
-        i_d = I_d[0]  # batching (if any) will be the second dim
+    for i_d, i_b in qd.ndrange(n_dofs, _B_info, axes=qd.static(eoa(dyn_info.dofs.invweight))):
+        I_d = [i_d, i_b] if qd.static(rigid_config.batch_dofs_info) else i_d
 
         for j in qd.static(range(3)):
             dyn_info.dofs.motion_ang[I_d][j] = dofs_motion_ang[i_d, j]
@@ -383,6 +388,45 @@ def kernel_clear_hibernated_mass_mat_updated(envs_idx: qd.types.ndarray(), rigid
         rigid_info.is_hibernated_mass_mat_updated[i_b] = False
 
 
+@qd.func
+def func_reset_hibernation_env(
+    i_b: int,
+    dyn_state: DynState,
+    constraint_state: ConstraintState,
+    dyn_info: DynInfo,
+    rigid_info: RigidInfo,
+    rigid_config: qd.template(),
+):
+    """Wake every link of an environment, with its dofs, geoms, entity and island.
+
+    A scene whose state is set (reset or set_state) must resume fully awake: the restored positions and velocities are a
+    discontinuity, and a link left hibernated would stay frozen and never be simulated again. The dofs are counted per
+    link, so that a scene without dofs reports none awake even though its dof buffers hold one slot at least.
+    """
+    n_links = dyn_state.links.is_hibernated.shape[0]
+    n_geoms = dyn_state.geoms.is_hibernated.shape[0]
+    n_entities = dyn_state.entities.is_hibernated.shape[0]
+    max_islands = constraint_state.island.is_hibernated.shape[0]
+
+    n_awake_dofs = 0
+    for i_l in range(n_links):
+        dyn_state.links.is_hibernated[i_l, i_b] = False
+        dyn_state.links.awake_steps[i_l, i_b] = 0
+        constraint_state.island.hibernated_next_link[i_l, i_b] = -1
+        link_I = [i_l, i_b] if qd.static(rigid_config.batch_links_info) else i_l
+        i_d_start = dyn_info.links.dof_start[link_I]
+        for i_d_ in range(dyn_info.links.n_dofs[link_I]):
+            dyn_state.dofs.is_hibernated[i_d_start + i_d_, i_b] = False
+            n_awake_dofs = n_awake_dofs + 1
+    rigid_info.n_awake_dofs[i_b] = n_awake_dofs
+    for i_g in range(n_geoms):
+        dyn_state.geoms.is_hibernated[i_g, i_b] = False
+    for i_e in range(n_entities):
+        dyn_state.entities.is_hibernated[i_e, i_b] = False
+    for i_island in range(max_islands):
+        constraint_state.island.is_hibernated[i_island, i_b] = 0
+
+
 @qd.kernel(fastcache=True)
 def kernel_reset_hibernation(
     envs_idx: qd.types.ndarray(),
@@ -392,34 +436,27 @@ def kernel_reset_hibernation(
     rigid_info: RigidInfo,
     rigid_config: qd.template(),
 ):
-    # Wake every body in the given envs. A scene whose state is set (reset or set_state) must resume fully awake: the
-    # restored positions and velocities are a discontinuity, and any body left hibernated would stay frozen and never
-    # be re-simulated. DOFs are counted per link (so a DOF-less scene reports zero awake DOFs even though its DOF
-    # buffers are padded to at least one slot).
-    n_links = dyn_state.links.is_hibernated.shape[0]
-    n_geoms = dyn_state.geoms.is_hibernated.shape[0]
-    n_entities = dyn_state.entities.is_hibernated.shape[0]
-    max_islands = constraint_state.island.is_hibernated.shape[0]
-
+    """Wake every link of the given envs (see func_reset_hibernation_env)."""
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.ALL))
     for i_b_ in range(envs_idx.shape[0]):
         i_b = envs_idx[i_b_]
-        n_awake_dofs = 0
-        for i_l in range(n_links):
-            dyn_state.links.is_hibernated[i_l, i_b] = False
-            dyn_state.links.awake_steps[i_l, i_b] = 0
-            constraint_state.island.hibernated_next_link[i_l, i_b] = -1
-            link_I = [i_l, i_b] if qd.static(rigid_config.batch_links_info) else i_l
-            for i_d_ in range(dyn_info.links.n_dofs[link_I]):
-                dyn_state.dofs.is_hibernated[dyn_info.links.dof_start[link_I] + i_d_, i_b] = False
-                n_awake_dofs = n_awake_dofs + 1
-        rigid_info.n_awake_dofs[i_b] = n_awake_dofs
-        for i_g in range(n_geoms):
-            dyn_state.geoms.is_hibernated[i_g, i_b] = False
-        for i_e in range(n_entities):
-            dyn_state.entities.is_hibernated[i_e, i_b] = False
-        for i_island in range(max_islands):
-            constraint_state.island.is_hibernated[i_island, i_b] = 0
+        func_reset_hibernation_env(i_b, dyn_state, constraint_state, dyn_info, rigid_info, rigid_config)
+
+
+@qd.kernel(fastcache=True)
+def kernel_masked_reset_hibernation(
+    envs_mask: qd.types.ndarray(),
+    dyn_state: DynState,
+    constraint_state: ConstraintState,
+    dyn_info: DynInfo,
+    rigid_info: RigidInfo,
+    rigid_config: qd.template(),
+):
+    """Wake every link of the envs the mask selects (see func_reset_hibernation_env)."""
+    qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.ALL))
+    for i_b in range(envs_mask.shape[0]):
+        if envs_mask[i_b]:
+            func_reset_hibernation_env(i_b, dyn_state, constraint_state, dyn_info, rigid_info, rigid_config)
 
 
 @qd.kernel(fastcache=True)
@@ -445,10 +482,14 @@ def kernel_init_link_fields(
 ):
     n_links = links_parent_idx.shape[0]
     _B = dyn_state.links.pos.shape[1]
+    # FIXME: quadrants#1181 - see kernel_init_dof_fields.
+    _B_info = 1
+    if qd.static(rigid_config.batch_links_info):
+        _B_info = dyn_info.links.parent_idx.shape[1]
 
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
-    for I_l in qd.grouped(dyn_info.links.parent_idx):
-        i_l = I_l[0]
+    for i_l, i_b in qd.ndrange(n_links, _B_info, axes=qd.static(eoa(dyn_info.links.parent_idx))):
+        I_l = [i_l, i_b] if qd.static(rigid_config.batch_links_info) else i_l
 
         dyn_info.links.parent_idx[I_l] = links_parent_idx[i_l]
         dyn_info.links.root_idx[I_l] = links_root_idx[i_l]
@@ -557,9 +598,15 @@ def kernel_init_joint_fields(
     dyn_info: DynInfo,
     rigid_config: qd.template(),
 ):
+    n_joints = joints_type.shape[0]
+    # FIXME: quadrants#1181 - see kernel_init_dof_fields.
+    _B_info = 1
+    if qd.static(rigid_config.batch_joints_info):
+        _B_info = dyn_info.joints.type.shape[1]
+
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
-    for I_j in qd.grouped(dyn_info.joints.type):
-        i_j = I_j[0]
+    for i_j, i_b in qd.ndrange(n_joints, _B_info, axes=qd.static(eoa(dyn_info.joints.type))):
+        I_j = [i_j, i_b] if qd.static(rigid_config.batch_joints_info) else i_j
 
         dyn_info.joints.type[I_j] = joints_type[i_j]
         dyn_info.joints.q_start[I_j] = joints_q_start[i_j]

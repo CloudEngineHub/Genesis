@@ -8,10 +8,11 @@ import trimesh
 
 import genesis as gs
 import genesis.utils.geom as gu
+import genesis.utils.mesh as mu
 import genesis.utils.terrain as tu
 from genesis.utils.misc import get_assets_dir, tensor_to_array
 
-from ..utils.assertions import assert_allclose
+from ..utils.assertions import assert_allclose, assert_equal
 
 
 @pytest.mark.parametrize(
@@ -246,41 +247,63 @@ def test_get_terrain_height(n_envs, tol):
 
 @pytest.mark.required
 def test_subterrain_parameters(show_viewer):
+    VERTICAL_SCALE = 0.005
+    HEIGHT = 0.5
+
+    # The random uniform tile draws its heights on a coarse grid of 2 x 3 samples, interpolated by a line and a parabola
+    random_uniform_parameters = {"min_height": HEIGHT, "max_height": HEIGHT, "step": HEIGHT, "downsampled_scale": 5.0}
     scene_ref = gs.Scene(show_viewer=show_viewer)
     terrain_ref = scene_ref.add_entity(
         morph=gs.morphs.Terrain(
-            n_subterrains=(2, 2),
-            subterrain_size=(12.0, 12.0),
+            n_subterrains=(1, 2),
+            subterrain_size=(12.0, 18.0),
             horizontal_scale=0.25,
-            subterrain_types="wave_terrain",
+            vertical_scale=VERTICAL_SCALE,
+            subterrain_types=[["wave_terrain", "random_uniform_terrain"]],
             name="wave_terrain",
+            subterrain_parameters={"random_uniform_terrain": random_uniform_parameters},
         )
     )
-
     height_ref = terrain_ref.geoms[0].metadata["height_field"]
 
     scene_test = gs.Scene(show_viewer=show_viewer)
     terrain_test = scene_test.add_entity(
         morph=gs.morphs.Terrain(
-            n_subterrains=(2, 2),
-            subterrain_size=(12.0, 12.0),
+            n_subterrains=(1, 2),
+            subterrain_size=(12.0, 18.0),
             horizontal_scale=0.25,
-            subterrain_types="wave_terrain",
+            vertical_scale=VERTICAL_SCALE,
+            subterrain_types=[["wave_terrain", "random_uniform_terrain"]],
             name="wave_terrain",
-            subterrain_parameters={"wave_terrain": {"amplitude": 0.2}},
+            subterrain_parameters={
+                "wave_terrain": {"amplitude": 0.2},
+                "random_uniform_terrain": random_uniform_parameters,
+            },
         )
     )
-
     height_test = terrain_test.geoms[0].metadata["height_field"]
 
-    assert_allclose((height_ref * 2.0), height_test, tol=gs.EPS)
+    n_cols_wave = int(18.0 / 0.25)
+    assert_equal(2.0 * height_ref[:, :n_cols_wave], height_test[:, :n_cols_wave])
+    assert_equal(height_test[:, n_cols_wave:], HEIGHT / VERTICAL_SCALE)
 
 
-def test_mesh_to_heightfield(tmp_path, show_viewer):
+def test_mesh_to_heightfield(asset_tmp_path, show_viewer):
     horizontal_scale = 2.0
     path_terrain = os.path.join(get_assets_dir(), "meshes", "terrain_45.obj")
 
     hf_terrain, xs, ys = tu.mesh_to_heightfield(path_terrain, spacing=horizontal_scale, oversample=1)
+
+    # The same terrain authored Y-up must sample to the same height field once its up axis is declared
+    mesh_terrain_yup = trimesh.load(path_terrain, force="mesh")
+    mesh_terrain_yup.apply_transform(mu.Y_UP_TRANSFORM)
+    path_terrain_yup = asset_tmp_path / "terrain_45_yup.obj"
+    mesh_terrain_yup.export(path_terrain_yup)
+    hf_terrain_yup, _, ys_yup = tu.mesh_to_heightfield(
+        path_terrain_yup, spacing=horizontal_scale, oversample=1, up_axis="y"
+    )
+    assert_equal(hf_terrain_yup, hf_terrain)
+    assert_equal(ys_yup, ys)
 
     # default heightfield starts at 0, 0, 0
     # translate to the center of the mesh

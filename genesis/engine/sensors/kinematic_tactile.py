@@ -46,8 +46,6 @@ from .tactile_shared import (
 if TYPE_CHECKING:
     from genesis.utils.ring_buffer import TensorRingBuffer
 
-    from .sensor_manager import SensorManager
-
 
 @qd.func
 def _func_query_contact_depth_penetration(
@@ -717,7 +715,11 @@ class KinematicTactileSensorMixin[ProbeSensorSharedMetadataT: ProbeSensorMetadat
     @gs.assert_unbuilt
     def build(self):
         super().build()
-        self._shared_metadata.append_filter(self._options.filter_link_idx)
+        with gs.indices.scope(self._shared_metadata.solver), gs.indices.scope(self.entity):
+            filtered_links_idx = tuple(
+                dict.fromkeys(link.idx for selector in self._options.filter_link_idx for link in selector.resolve())
+            )
+        self._shared_metadata.append_filter(filtered_links_idx)
         # The candidate geoms of each sensor are its contacts, scattered every step (see
         # _kernel_build_sensor_candidate_geom_mask)
         n_sensors = len(self._manager._sensors_by_type[type(self)])
@@ -979,10 +981,8 @@ class KinematicTaxelSensor(
     # ``ProbeSensorMixin._taxel_channel_groups`` for how this drives dead-taxel cache-col -> probe mapping.
     _taxel_channel_groups: int = 2
 
-    def __init__(
-        self, options: KinematicTaxelOptions, idx: int, shared_context, shared_metadata, manager: "SensorManager"
-    ):
-        super().__init__(options, idx, shared_context, shared_metadata, manager)
+    def __init__(self, options: KinematicTaxelOptions):
+        super().__init__(options)
         # Resolve the grid frame for spatial crosstalk (flat pos/normals are already populated by the base mixins).
         self._setup_crosstalk_grid(options)
 

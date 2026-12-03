@@ -148,6 +148,7 @@ from .abd.misc import (
     kernel_init_geom_fields,
     kernel_init_link_dynamics,
     kernel_init_vert_fields,
+    kernel_masked_reset_hibernation,
     kernel_reset_hibernation,
     kernel_update_heterogeneous_link_info,
     kernel_wakeup_coupled_links,
@@ -240,6 +241,7 @@ def _sanitize_sol_params(
 
 class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
     entity_spec_cls: ClassVar[type[gs.entities.Spec]] = gs.entities.Rigid
+    entity_selector_cls: ClassVar[type[gs.indices.Entity]] = gs.indices.RigidEntity
 
     _entity_classes = ((Drone, DroneEntity), (Terrain, TerrainEntity), (Morph, RigidEntity))
     # override typing
@@ -1463,10 +1465,8 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                 kernel_forward_kinematics_links_geoms(
                     envs_idx, self.dyn_state, self.dyn_info, self.rigid_info, self.rigid_config
                 )
-        elif isinstance(self.sim.coupler, SAPCoupler) or self._requires_grad:
+        elif isinstance(self.sim.coupler, SAPCoupler):
             # A SAP-coupled substep replaces the constraint solve by the coupler's own, so it keeps its own launches.
-            # FIXME: quadrants#946 - a graph refuses the ndarrays that own a gradient, so a scene tracking gradients
-            # launches the substep kernels one by one.
             kernel_step_1(
                 self.dyn_state,
                 self.constraint_solver.constraint_state,
@@ -1475,11 +1475,7 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                 self.rigid_config,
                 substep_status,
             )
-            if isinstance(self.sim.coupler, SAPCoupler):
-                update_qvel(self.dyn_state, self.rigid_info, self.rigid_config)
-            else:
-                self._func_constraint_force()
-                kernel_step_2(self.dyn_state, self.dyn_info, self.rigid_info, self.rigid_config, self._errno)
+            update_qvel(self.dyn_state, self.rigid_info, self.rigid_config)
         else:
             # The work before the constraint solve is captured as three graphs, since the compile time of a kernel grows
             # faster than its size while one more graph replay costs next to nothing. The collision detection takes a
@@ -1771,17 +1767,13 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
 
     @mutates
     def set_state(
-        self,
-        state: SolverCheckpoint,
-        envs_idx: int | Sequence[int] | np.ndarray | torch.Tensor | None = None,
-        *,
-        partial: bool = False,
+        self, state: SolverCheckpoint, envs_idx: int | Sequence[int] | np.ndarray | torch.Tensor | None = None
     ) -> None:
         """
         Write back the state 'get_state' returned, in some environments.
 
-        A restored state resumes fully awake (see kernel_reset_hibernation), with the warm starts of the collision
-        detection and of the constraint solve as saved.
+        A restored state resumes fully awake (see kernel_reset_hibernation), its contacts and constraints cleared, with
+        the warm starts of the collision detection and of the constraint solve as saved.
 
         Parameters
         ----------
@@ -1789,8 +1781,6 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             The state 'get_state' returned.
         envs_idx : None | int | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
-        partial : bool, optional
-            Whether to keep the contacts of the bodies the state moves, which are dropped otherwise. Defaults to False.
         """
         super().set_state(state, envs_idx)
         if self._use_hibernation and gs.use_zerocopy:
@@ -1811,21 +1801,24 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             assign_indexed_tensor(n_awake_dofs, envs_mask, self.n_dofs)
             if gs.backend == gs.metal:
                 torch.mps.synchronize()
-        if (self._use_hibernation and not gs.use_zerocopy) or not partial:
-            # The kernels that follow take the selection sanitized once for all of them
+        # The kernels that follow take the selection sanitized once for all of them, a tensor as it is
+        if not isinstance(envs_idx, torch.Tensor):
             envs_idx = self._sim.sanitize_envs_idx(envs_idx)
-            if self._use_hibernation and not gs.use_zerocopy:
-                kernel_reset_hibernation(
-                    envs_idx,
-                    self.dyn_state,
-                    self.constraint_solver.constraint_state,
-                    self.dyn_info,
-                    self.rigid_info,
-                    self.rigid_config,
-                )
-            if not partial:
-                self.collider.clear(envs_idx, reset_warm_start=False)
-                self.constraint_solver.clear(envs_idx)
+        if self._use_hibernation and not gs.use_zerocopy:
+            if envs_idx.dtype == torch.bool:
+                fn = kernel_masked_reset_hibernation
+            else:
+                fn = kernel_reset_hibernation
+            fn(
+                envs_idx,
+                self.dyn_state,
+                self.constraint_solver.constraint_state,
+                self.dyn_info,
+                self.rigid_info,
+                self.rigid_config,
+            )
+        self.collider.clear(envs_idx, reset_warm_start=False)
+        self.constraint_solver.clear(envs_idx)
         self._restart()
 
     @property

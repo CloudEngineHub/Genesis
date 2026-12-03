@@ -16,6 +16,7 @@ from genesis.constants import XACRO_FORMAT
 from genesis.ext import urdfpy
 
 from . import geom as gu
+from . import mesh as mu
 from . import urdf as uu
 from .misc import get_assets_dir, redirect_libc_stderr, unique_rows
 
@@ -673,7 +674,22 @@ def parse_geom(mj, i_g, scale, surface, xml_path):
         geom_data = None
 
         mesh_path_start = mj.mesh_pathadr[mj_mesh.id]
-        metadata["mesh_path"], *_ = mj.paths[mesh_path_start:].decode("utf-8").split("\x00")
+        if mesh_path_start >= 0:
+            # MuJoCo mixes separators in the paths it stores on Windows, so the path is normalized to name the file as
+            # every other asset does.
+            mesh_path, *_ = mj.paths[mesh_path_start:].decode("utf-8").split("\x00")
+            metadata["mesh_path"] = os.path.normpath(mesh_path)
+        # MuJoCo moves the vertices of a mesh into a frame of its own as it compiles them, which the scale of the morph
+        # then scales. A mesh stated in an MJCF given as text has no file.
+        asset_file = metadata.get("mesh_path", xml_path)
+        if os.path.isfile(asset_file):
+            metadata["asset"] = mu.MjcfAsset(
+                asset_file,
+                mj_mesh.name,
+                scale=tuple((mj.mesh_scale[mj_mesh.id] * scale).tolist()),
+                pos=tuple((mj.mesh_pos[mj_mesh.id] * scale).tolist()),
+                quat=tuple(mj.mesh_quat[mj_mesh.id].tolist()),
+            )
     else:
         gs.logger.warning(f"Unsupported MJCF geom type '{mj_geom.type}'.")
         return []

@@ -28,7 +28,6 @@ import quadrants as qd
 from quadrants.lang import kernel_impl
 from quadrants.lang._fast_caching import args_hasher, src_hasher
 from quadrants.lang._perf_dispatch import PerformanceDispatcher
-from quadrants.lang._template_mapper import TemplateMapper
 from quadrants.lang.kernel import Kernel
 from quadrants.lang.util import to_pytorch_type
 from quadrants.types.enums import AutodiffMode
@@ -525,7 +524,9 @@ def data_to_array(data, *, to_torch: bool = False, copy: bool | None = None):
             data = data.clone()
         return data if to_torch else tensor_to_array(data)
     if isinstance(data, (qd.Tensor, qd.Field, qd.Ndarray)):
-        # The data is copied as it stands (see 'no_read_guard')
+        # The data is copied as it stands. The module tracking the arrays imports this one, hence the local import.
+        from genesis.engine.state_change import no_read_guard
+
         with no_read_guard():
             return qd_to_torch(data, copy=copy) if to_torch else qd_to_numpy(data, copy=copy)
     if isinstance(data, np.ndarray):
@@ -956,25 +957,6 @@ def _apply_masks(out, value, row_mask, col_mask, keepdim, copy, *, to_torch):
     return out[mask]
 
 
-# The function each read of a tracked quadrants array calls first, by array, None for none (see '_register_readers')
-_array_readers: Mapping[Any, Callable[[], bool]] | None = None
-
-
-@contextmanager
-def no_read_guard() -> Iterator[None]:
-    """Lift the read guard within the block, the quadrants arrays being read as they stand (see 'qd_to_torch').
-
-    A copy of the data itself, such as a checkpoint or the save of a backward pass, holds what the arrays hold, while a
-    consumer of their values reads them current.
-    """
-    global _array_readers
-    readers, _array_readers = _array_readers, None
-    try:
-        yield
-    finally:
-        _array_readers = readers
-
-
 # TODO: The fixed cost of each call dominates the getters reading small arrays, which a dedicated pass should cut down.
 def qd_to_torch(
     value: qd.Tensor | qd.Field | qd.Ndarray,
@@ -997,11 +979,12 @@ def qd_to_torch(
         without raising an exception if not.
     """
     # A read with 'copy=False' is a handle on the memory, whose values its holder reads later, so it always goes on. Any
-    # other read may copy, and returns None for an array neither fresh nor refreshable (see 'ChangeLog.is_fresh').
-    if _array_readers is not None:
-        read = _array_readers.get(value)
-        if read is not None and not read() and copy is not False:
-            return None
+    # other read returns None while an environment it reads is neither fresh nor refreshable. The module tracking the
+    # arrays imports this one, hence the local import.
+    from genesis.engine.state_change import maybe_refresh
+
+    if not maybe_refresh(value, row_mask, col_mask, transpose) and copy is not False:
+        return None
     if isinstance(value, qd.Tensor):
         value = value._unwrap()
 
@@ -1054,25 +1037,6 @@ def qd_to_torch(
     return _apply_masks(tensor, value, row_mask, col_mask, keepdim, copy, to_torch=True)
 
 
-def _register_readers(readers: Mapping[Any, Callable[[], bool]] | None) -> None:
-    """Set the functions 'qd_to_torch' and 'qd_to_numpy' call before reading the arrays they are given for.
-
-    They let the arrays derived from the state refresh as they are read, and a copy of an array that is neither fresh
-    nor refreshable return None (see 'genesis.engine.state_change').
-
-    Parameters
-    ----------
-    readers : Mapping[Any, Callable[[], bool]] | None
-        The function of each array, returning whether its read goes on, kept as given so that it follows the arrays
-        added later, None for none.
-    """
-    global _array_readers
-    _array_readers = readers
-
-
-qd_to_torch.register_readers = _register_readers
-
-
 def qd_to_numpy(
     value: qd.Tensor | qd.Field | qd.Ndarray,
     row_mask: int | range | slice | tuple[int, ...] | list[int] | torch.Tensor | np.ndarray | None = None,
@@ -1093,11 +1057,17 @@ def qd_to_numpy(
         copy (bool, optional): Wether to enforce returning a copy no matter what. None to avoid copy if possible
         without raising an exception if not.
     """
+    # A read from the device goes through 'qd_to_torch', which guards it
+    if gs.use_zerocopy.is_supported and gs.backend != gs.cpu:
+        if copy is False:
+            gs.raise_exception("Specifying 'copy=False' is not supported by this method if 'gs.backend != gs.cpu'.")
+        tensor = qd_to_torch(value, row_mask, col_mask, keepdim, transpose)
+        return None if tensor is None else tensor_to_array(tensor)
     # See 'qd_to_torch' for the reads returning None
-    if _array_readers is not None:
-        read = _array_readers.get(value)
-        if read is not None and not read() and copy is not False:
-            return None
+    from genesis.engine.state_change import maybe_refresh
+
+    if not maybe_refresh(value, row_mask, col_mask, transpose) and copy is not False:
+        return None
     if isinstance(value, qd.Tensor):
         value = value._unwrap()
 
@@ -1110,11 +1080,6 @@ def qd_to_numpy(
         if copy is False:
             gs.raise_exception("Specifying 'copy=False' is not supported if 'gs.use_zerocopy=False'.")
         array = _maybe_transpose_np(value.to_numpy(), value, transpose)
-        is_copy = True
-    elif gs.backend != gs.cpu:
-        if copy is False:
-            gs.raise_exception("Specifying 'copy=False' is not supported by this method if 'gs.backend != gs.cpu'.")
-        array = tensor_to_array(qd_to_torch(value, transpose=transpose))
         is_copy = True
     else:
         try:
@@ -1202,22 +1167,6 @@ def _try_load_fastcache_by_autodiff_mode(kernel, args, key):
 kernel_impl._kernel_impl = _kernel_impl_with_adjoint_callable
 Kernel._try_load_fastcache = _try_load_fastcache_by_autodiff_mode
 
-# FIXME: quadrants#1037 - a kernel keeps the template arguments of every call across 'qd.reset', fields included, so
-# every scene outlives 'gs.destroy'. The mapper is rebuilt on reset, along with the data keyed by its instance ids.
-_kernel_reset = Kernel.reset
-
-
-def _kernel_reset_with_template_args(kernel):
-    _kernel_reset(kernel)
-    # The kernel constructor runs the reset before creating these containers, hence fresh ones
-    kernel.mapper = TemplateMapper(kernel.arg_metas, kernel.template_slot_locations)
-    kernel.used_py_dataclass_parameters_by_key_enforcing = {}
-    kernel._struct_ndarray_launch_info_by_key = {}
-    kernel._struct_primitive_launch_info_by_key = {}
-    kernel._mutable_nd_cached_key = None
-    kernel._mutable_nd_cached_val = []
-
-
 # FIXME: quadrants#1038 - a performance dispatcher keeps the arguments of its last call for the lifetime of the process,
 # so the last scene outlives 'gs.destroy'. They are released on reset, which only costs the next call its shortcut.
 _perf_dispatcher_init = PerformanceDispatcher.__init__
@@ -1234,7 +1183,6 @@ def _perf_dispatcher_init_released_on_reset(dispatcher, *args, **kwargs):
     qd.lang.impl.on_reset(functools.partial(_release_dispatcher_args, weakref.ref(dispatcher)))
 
 
-Kernel.reset = _kernel_reset_with_template_args
 PerformanceDispatcher.__init__ = _perf_dispatcher_init_released_on_reset
 
 

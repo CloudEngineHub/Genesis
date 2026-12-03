@@ -14,7 +14,7 @@ import quadrants as qd
 import genesis as gs
 from genesis.engine.entities.base_entity import Entity
 from genesis.engine.force_fields import ForceField, ForceFields
-from genesis.engine.state_change import ChangeLog, TrackableMixin, mutates
+from genesis.engine.state_change import ChangeLog, TrackableMixin, mutates, no_read_guard, untracked_launches
 from genesis.engine.states import SolverCheckpoint
 from genesis.grad.bridge import RolloutGraph, no_grad
 from genesis.repr_base import RBC
@@ -496,24 +496,13 @@ class GravityMixin(BuildableMixin):
 
     _gravity: "qd.Tensor | None" = None
 
-    def _build_gravity(self, gravity=None):
-        """Allocate the buffer storing this solver's gravity and fill it with the value from the options.
+    def _build_gravity(self, gravity: qd.Tensor) -> None:
+        """Fill the gravity buffer that the solver declares with the gravity of its options, in every environment.
 
-        Called once, at build time, every environment getting the same value. Pass `gravity` to reuse a buffer the
-        solver already declares among its own arrays, as the rigid solver does with `RigidInfo.gravity`, so that
-        `set_gravity` and the kernels read the same memory. Leave it out to have a field allocated here, for a
-        solver whose kernels read gravity as an attribute of the solver object. A solver holding no entity gets no
-        buffer, and its accessors then raise.
+        A solver holding no entity keeps no buffer, and its accessors then raise.
         """
-        # FIXME: a field is what a kernel taking the solver as a template can read, since Quadrants resolves no
-        # ndarray attribute of a @qd.data_oriented class in kernel scope. Two ways out, either of which lets the solver
-        # declare its buffer: adding ndarray support to that resolution, or migrating the solver to a frozen dataclass
-        # so its ndarrays are predeclared. Until then the buffer is only allocated for a solver with an entity, since a
-        # field costs an SNode tree that Quadrants never gives back short of qd.reset().
         if not self.is_active:
             return
-        if gravity is None:
-            gravity = qd.tensor(gs.qd_vec3, (self.n_envs_,), backend=qd.Backend.FIELD)
         self._gravity = gravity
         self._gravity.from_numpy(np.tile(np.array(self._options.gravity, dtype=gs.np_float), (self.n_envs_, 1)))
 
@@ -571,6 +560,8 @@ class Solver(TrackableMixin, BuildableMixin, BatchedMixin, ErrnoMixin, Checkpoin
     is_differentiable: bool = False
     # The entity spec class whose entities the solver simulates, which the simulator dispatches on
     entity_spec_cls: ClassVar[type[gs.entities.Spec]]
+    # The selector of the entities the solver simulates, which the entity selectors check and cast into as they resolve
+    entity_selector_cls: ClassVar[type[gs.indices.Entity]] = gs.indices.Entity
 
     def __init__(self, sim: "Simulator", options):
         self._uid = gs.UID()
@@ -595,9 +586,10 @@ class Solver(TrackableMixin, BuildableMixin, BatchedMixin, ErrnoMixin, Checkpoin
         boundary_only: bool = False,
         envs_idx: int | Sequence[int] | np.ndarray | torch.Tensor | None = None,
     ) -> list[DataItem]:
-        items = super().load_checkpoint(checkpoint, boundary_only=boundary_only, envs_idx=envs_idx)
-        # The restore writes through zero-copy views, which no launch tracks, the derived arrays restored with the state
-        # being fresh (see 'ChangeLog.add').
+        # The restore is recorded once in the environments it reaches, the derived arrays restored with the state being
+        # fresh (see 'ChangeLog.add'). The copies it launches for the arrays without a zero-copy view write them whole.
+        with untracked_launches():
+            items = super().load_checkpoint(checkpoint, boundary_only=boundary_only, envs_idx=envs_idx)
         self.changelog.add(*[item.array for item in items if isinstance(item, ArrayItem)], envs_idx=envs_idx)
         return items
 
@@ -800,14 +792,25 @@ class Solver(TrackableMixin, BuildableMixin, BatchedMixin, ErrnoMixin, Checkpoin
         to 'qd_to_torch': a getter returning what it reads asks for a copy, since a getter returns by value. While the
         operations of the solver are recorded, the read is one operation of the rollout whose outputs are copies of the
         whole arrays, which a later step leaves untouched, and from which torch selects the slots (see 'record_read').
-        None when one of the arrays is neither fresh nor refreshable (see 'qd_to_torch').
+        None when an array is neither fresh nor refreshable in the environments read (see 'ChangeLog.is_fresh').
         """
         is_single = isinstance(data, (qd.Tensor, qd.Field, qd.Ndarray))
         fields = (data,) if is_single else tuple(data)
         copy = True if self.is_recording else copy
         tensors = [qd_to_torch(field, transpose=is_batched, copy=copy) for field in fields]
+        # The arrays are read whole, so the read guard of 'qd_to_torch' checks every environment of an array, while the
+        # environments read alone count.
         if any([tensor is None for tensor in tensors]):
-            return None
+            if not is_batched or envs_idx is None:
+                return None
+            for field, tensor in zip(fields, tensors):
+                if tensor is None and not self.changelog.is_fresh(field, envs_idx=envs_idx):
+                    return None
+            with no_read_guard():
+                tensors = [
+                    qd_to_torch(field, transpose=is_batched, copy=copy) if tensor is None else tensor
+                    for field, tensor in zip(fields, tensors)
+                ]
         if self.is_recording:
             self.record_read(tuple(tensors), fields)
         # A selection that only advanced indexing reaches is a copy, which 'copy=False' refuses as 'qd_to_torch' does
