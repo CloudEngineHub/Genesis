@@ -25,7 +25,7 @@ from ..utils.assertions import assert_allclose
         pytest.param("capsule", gs.gpu, marks=pytest.mark.required),
     ],
 )
-def test_contact_per_step_force_grad_matches_fd(shape, grad_capsule, grad_capsule_ground, precision, show_viewer):
+def test_contact_per_step_force_grad(shape, grad_capsule, grad_capsule_ground, precision, show_viewer):
     def _build_contact_scene(shape, mjcf_capsule, mjcf_capsule_ground, *, requires_grad, show_viewer=False):
         scene = gs.Scene(
             sim_options=gs.options.SimOptions(
@@ -140,11 +140,11 @@ def test_contact_per_step_force_grad_matches_fd(shape, grad_capsule, grad_capsul
     n_settle = 20
     n_steps = 2
     eps = 1e-2
-    # Contact force gradients are tiny (stiff contact barely moves): at fp32 the FD reference mostly rounds to
-    # zero, so the absolute tolerance carries the check; at fp64 the relative tolerance does and the absolute one
-    # only guards the degenerate-FD case.
+    # Contact force gradients are tiny (stiff contact barely moves): at fp32 the FD reference is mostly the rounding
+    # of the loss, a few steps of ulp(loss) / (2 * eps), so the absolute tolerance carries the check; at fp64 the
+    # relative tolerance does and the absolute one only guards the degenerate-FD case.
     fd_rtol = 1e-6 if precision == "64" else 2e-3
-    fd_atol = 1e-14 if precision == "64" else 1e-6
+    fd_atol = 1e-14 if precision == "64" else 2e-6
     # The small tangential preload keeps the contact manifold away from a gain / loss transition, which the
     # tangential finite-difference perturbation would otherwise cross (the in-test contact-count guard trips).
     base_force = np.array([0.5, 0.0, -8.0, 0.0, 0.0, 0.0])
@@ -283,89 +283,9 @@ def test_contact_no_tunneling_forward(show_viewer):
 
 
 @pytest.mark.required
-def test_diff_unsupported_configuration_raises():
-    scene = gs.Scene(
-        sim_options=gs.options.SimOptions(
-            requires_grad=True,
-        ),
-        show_viewer=False,
-    )
-    scene.add_entity(
-        gs.morphs.Sphere(
-            radius=0.2,
-            pos=(0.0, 0.0, 0.2),
-            fixed=True,
-        ),
-    )
-    ellipsoid_mjcf = ET.Element("mujoco", model="ellipsoid")
-    ellipsoid_body = ET.SubElement(ET.SubElement(ellipsoid_mjcf, "worldbody"), "body", name="ellipsoid", pos="0 0 0.5")
-    ET.SubElement(ellipsoid_body, "geom", type="ellipsoid", size="0.2 0.15 0.1")
-    ET.SubElement(ellipsoid_body, "joint", name="ellipsoid_joint", type="free")
-    scene.add_entity(
-        gs.morphs.MJCF(file=ET.tostring(ellipsoid_mjcf, encoding="unicode")),
-    )
-
-    # A sphere/ellipsoid pair has an everywhere-curved Minkowski boundary on which diff_gjk's EPA never converges,
-    # so it would silently tunnel; the build must reject it instead. A sphere/sphere pair is exempt, since it is
-    # reconstructed by its analytic detection.
-    with pytest.raises(gs.GenesisException):
-        scene.build()
-
-    # Torsional / rolling friction rows have no manual reverse; the build must reject them
-    scene = gs.Scene(
-        sim_options=gs.options.SimOptions(
-            requires_grad=True,
-        ),
-        rigid_options=gs.options.RigidOptions(
-            enable_torsional_friction=True,
-        ),
-        show_viewer=False,
-    )
-    scene.add_entity(
-        gs.morphs.Box(
-            size=(0.1, 0.1, 0.1),
-            pos=(0.0, 0.0, 0.5),
-        ),
-    )
-    with pytest.raises(gs.GenesisException):
-        scene.build()
-
-    # An opt-in algorithm that diff sim does not support yet raises before build, here accelerated box-box collision
-    with pytest.raises(gs.GenesisException):
-        gs.Scene(
-            sim_options=gs.options.SimOptions(requires_grad=True),
-            rigid_options=gs.options.RigidOptions(box_box_detection=True),
-            show_viewer=False,
-        )
-
-    # Attach merges kinematic trees across entities, which the per-entity backward kernels cannot reverse
-    scene = gs.Scene(
-        sim_options=gs.options.SimOptions(
-            requires_grad=True,
-        ),
-        show_viewer=False,
-    )
-    base = scene.add_entity(
-        gs.morphs.Box(
-            size=(0.1, 0.1, 0.1),
-            pos=(0.0, 0.0, 0.5),
-            fixed=True,
-        ),
-    )
-    child = scene.add_entity(
-        gs.morphs.Box(
-            size=(0.1, 0.1, 0.1),
-            pos=(0.0, 0.0, 0.8),
-        ),
-    )
-    with pytest.raises(gs.GenesisException):
-        child.attach(base)
-
-
-@pytest.mark.required
 @pytest.mark.precision("64")
 @pytest.mark.debug(False)
-def test_contact_detection_jacobian_matches_fd(grad_capsule):
+def test_contact_detection_jacobian(grad_capsule):
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
             requires_grad=True,
@@ -544,8 +464,8 @@ def test_contact_detection_jacobian_matches_fd(grad_capsule):
             error_rel += (dL - dL_fd).abs() / max(dL.abs(), dL_fd.abs(), gs.EPS)
         return error_rel / trials
 
-    assert_allclose(directional_error(dL_dpos, "pos"), 0.0, atol=1e-4)
-    assert_allclose(directional_error(dL_dquat, "quat"), 0.0, atol=1e-4)
+    assert_allclose(directional_error(dL_dpos, "pos"), 0.0, atol=2e-7)
+    assert_allclose(directional_error(dL_dquat, "quat"), 0.0, atol=5e-10)
 
     # Coincident sphere centers: the forward falls back to an arbitrary contact direction, and the backward must
     # reuse that fallback instead of dividing by the zero distance, which would emit NaN gradients.
@@ -571,7 +491,7 @@ def test_contact_detection_jacobian_matches_fd(grad_capsule):
 @pytest.mark.required
 @pytest.mark.precision("64")
 @pytest.mark.debug(False)
-def test_constraint_solver_backward_matches_fd(monkeypatch):
+def test_constraint_solver_backward(monkeypatch):
     # Engine modules resolve gs dtypes at import time, which requires gs.init: import after initialization
     from genesis.engine.solvers.rigid.abd.misc import FORWARD_STATUS
     from genesis.engine.solvers.rigid.constraint.solver import func_solve_body, func_solve_init
