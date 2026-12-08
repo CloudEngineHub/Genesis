@@ -41,6 +41,7 @@ from .broadphase import func_broad_phase
 from .constants import CCD_ALGORITHM_CODE
 from .contact import (
     collider_kernel_get_contacts,
+    collider_kernel_masked_reset,
     collider_kernel_reset,
     func_clamp_prune_contacts,
     func_clamp_prune_contacts_coop,
@@ -136,6 +137,7 @@ class Collider:
         self.clear()
 
         rigid_solver.changelog.register_arrays(self.data)
+        rigid_solver.changelog.register_cleaner(self.reset)
         # The results of 'get_contacts' by layout, the contact points apart from their forces, which also follow the
         # dynamics (see 'invalidated_by' in collider/data.py).
         contact_data = self.collider_state.contact_data
@@ -215,8 +217,9 @@ class Collider:
             n_contacts_per_convex_pair = 8
         else:
             n_contacts_per_convex_pair = 5
-        # A terrain pair holds a contact patch on each face of a crease, as a pair of planes would
-        n_contacts_per_terrain_pair = 2 * n_contacts_per_convex_pair
+        # A terrain pair holds the contacts that best carry the wrench of the patches of all the faces it rests on, a
+        # cap that sizes the buffers (see func_reduce_contacts_by_wrench)
+        n_contacts_per_terrain_pair = 8
 
         # Nonconvex pairs and box-box pairs emit a whole contact ring or face patch, so they share a cap of their own,
         # which keeps the buffer of ordinary convex pairs small. Fewer points let parts of an extended patch drop out
@@ -856,12 +859,16 @@ class Collider:
             self.collider_info.terrain_scale.from_numpy(entity.terrain_scale)
             self.collider_info.terrain_xyz_maxmin.from_numpy(xyz_maxmin)
 
-    def reset(self, envs_idx=None, *, cache_only: bool = True) -> None:
+    def reset(self, envs_idx=None) -> None:
+        """Drop the warm start of the detection in the environments of a mask or of indices, all of them for None.
+
+        The warm start is dropped where it is stale before the next detection reads it (see
+        'ChangeLog.register_cleaner').
+        """
         if gs.use_zerocopy:
             envs_mask = indices_to_mask(envs_idx)
-            if not cache_only:
-                first_time = qd_to_torch(self.collider_state.first_time, copy=False)
-                assign_indexed_tensor(first_time, envs_mask, True)
+            first_time = qd_to_torch(self.collider_state.first_time, copy=False)
+            assign_indexed_tensor(first_time, envs_mask, True)
 
             if self.collider_config.has_non_box_plane_convex_convex:
                 pairs_mask = (slice(None), *envs_mask)
@@ -874,10 +881,11 @@ class Collider:
                 torch.mps.synchronize()
             return
 
-        envs_idx = self._solver.sim.sanitize_envs_idx(envs_idx)
-        collider_kernel_reset(
-            envs_idx, self.collider_state, self._solver.rigid_config, self.collider_config, cache_only
-        )
+        if isinstance(envs_idx, torch.Tensor) and envs_idx.dtype == torch.bool:
+            reset_fn = collider_kernel_masked_reset
+        else:
+            envs_idx, reset_fn = self._solver.sim.sanitize_envs_idx(envs_idx), collider_kernel_reset
+        reset_fn(envs_idx, self.collider_state, self._solver.rigid_config, self.collider_config)
 
     # What it writes is no result, until the next detection or step computes it anew
     @scoped_kind(DataKind.SCRATCH)
