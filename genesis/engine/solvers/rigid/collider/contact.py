@@ -20,73 +20,59 @@ from .data import ColliderInfo, ColliderState, GJKState
 
 @qd.func
 def func_smooth_surface_point(
-    i_ga: int,
-    i_gb: int,
-    normal: qd.types.vector(3),
-    contact_pos: qd.types.vector(3),
-    ga_pos: qd.types.vector(3),
-    ga_quat: qd.types.vector(4),
-    gb_pos: qd.types.vector(3),
-    gb_quat: qd.types.vector(4),
+    i_g: int,
+    normal_g: qd.types.vector(3),
+    witness_pos: qd.types.vector(3),
+    geom_pos: qd.types.vector(3),
+    geom_quat: qd.types.vector(4),
     dyn_info: DynInfo,
     rigid_config: qd.template(),
 ):
-    """Locate the point of the smooth side of a contact, if it has one, deepest into the other side along the normal.
+    """Locate the point of a smooth geom deepest into the other side of a contact along its normal.
 
-    The normal points from geom B to geom A, and the poses must be in the frame of the contact. Returns the smooth
-    geom, -1 if neither side is smooth, its surface point, and the normal pointing from the other geom into it.
+    The witness is the point of geom 'i_g' deepest into the other side as the detection reports it, or a point near
+    it. The normal points from the other geom into geom 'i_g', and the pose must be in the frame of the contact.
+    Returns whether the geom is smooth, then its surface point, the witness for a geom that is not smooth.
     """
-    i_g_smooth = -1
-    surface_pos = contact_pos
-    normal_g = normal
+    is_smooth = False
+    surface_pos = witness_pos
     if qd.static(not rigid_config.enable_mujoco_compatibility):
-        # Geom pairs are sorted by ascending type, so a smooth primitive sits on the A side when paired with a polytope,
-        # and smooth-vs-smooth pairs go through closed-form detections that never reach this helper: at most one side
-        # is smooth. The B side takes the opposite normal.
-        type_a = dyn_info.geoms.type[i_ga]
-        i_g, geom_pos, geom_quat, normal_g = i_ga, ga_pos, ga_quat, normal
-        if (
-            type_a != gs.GEOM_TYPE.SPHERE
-            and type_a != gs.GEOM_TYPE.ELLIPSOID
-            and type_a != gs.GEOM_TYPE.CAPSULE
-            and type_a != gs.GEOM_TYPE.CYLINDER
-        ):
-            i_g, geom_pos, geom_quat, normal_g = i_gb, gb_pos, gb_quat, -normal
         geom_type = dyn_info.geoms.type[i_g]
-        geom_data = dyn_info.geoms.data[i_g]
-
-        is_smooth = True
         if geom_type == gs.GEOM_TYPE.SPHERE:
-            surface_pos = geom_pos - geom_data[0] * normal_g
+            is_smooth = True
+            surface_pos = geom_pos - dyn_info.geoms.data[i_g][0] * normal_g
         elif geom_type == gs.GEOM_TYPE.ELLIPSOID:
             # In its frame, the point of the ellipsoid of outward normal -n is -(a^2 n_x, b^2 n_y, c^2 n_z) divided by
             # sqrt(a^2 n_x^2 + b^2 n_y^2 + c^2 n_z^2), which the Lagrangian of the support along -n gives
+            is_smooth = True
+            geom_data = dyn_info.geoms.data[i_g]
             semi_axes_sq = qd.Vector([geom_data[0] ** 2, geom_data[1] ** 2, geom_data[2] ** 2])
             normal_local = gu.qd_inv_transform_by_quat(normal_g, geom_quat)
             surface_local = -semi_axes_sq * normal_local / qd.sqrt(semi_axes_sq.dot(normal_local**2))
             surface_pos = gu.qd_transform_by_trans_quat(surface_local, geom_pos, geom_quat)
         elif geom_type == gs.GEOM_TYPE.CAPSULE or geom_type == gs.GEOM_TYPE.CYLINDER:
-            # A contact on the barrel keeps the axial coordinate of the position reported, clamped to the segment of the
-            # axis, along local +z. A capsule sweeps a sphere along its axis, so that its surface point lies a radius
-            # from the axis along the normal, a contact on a round cap degenerating to that of a sphere. A cylinder has
-            # its surface point a radius from the axis along the part of the normal across the axis, which leaves a
-            # contact on its rim in the plane of its cap, as when it rests on its side or across a crease. A normal
-            # along the axis of a cylinder marks a contact on a flat cap, which has no curvature to refine: the axial
-            # coordinate alone cannot tell it from a contact on the rim.
-            half_length = 0.5 * geom_data[1]
+            # The surface point takes the axial coordinate of the witness, clamped to the segment of the axis along
+            # local +z. A witness on a round cap or a rim projects beyond the segment and clamps to its end, so that
+            # the axial coordinate holds on a cap as on the barrel, and a tilt of the normal leaves it in place. A
+            # capsule sweeps a sphere along its axis, so that its surface point lies a radius from the axis along the
+            # normal. A cylinder has its surface point a radius from the axis along the part of the normal across the
+            # axis, which leaves a contact on its rim in the plane of its cap, as when it rests on its side or across a
+            # crease. A normal along the axis of a cylinder marks a contact on a flat cap, which has no curvature to
+            # refine: the axial coordinate alone cannot tell it from a contact on the rim.
             axis_dir = gu.qd_transform_by_quat_fast(qd.Vector([0.0, 0.0, 1.0]), geom_quat)
-            t_axial = qd.math.clamp((contact_pos - geom_pos).dot(axis_dir), -half_length, half_length)
             normal_across = normal_g
+            is_smooth = True
             if geom_type == gs.GEOM_TYPE.CYLINDER:
                 normal_axial = normal_g.dot(axis_dir)
                 is_smooth = qd.abs(normal_axial) < 0.5
-                normal_across = (normal_g - normal_axial * axis_dir).normalized()
-            surface_pos = geom_pos + t_axial * axis_dir - geom_data[0] * normal_across
-        else:
-            is_smooth = False
-        if is_smooth:
-            i_g_smooth = i_g
-    return i_g_smooth, surface_pos, normal_g
+                if is_smooth:
+                    normal_across = (normal_g - normal_axial * axis_dir).normalized()
+            if is_smooth:
+                geom_data = dyn_info.geoms.data[i_g]
+                half_length = 0.5 * geom_data[1]
+                t_axial = qd.math.clamp((witness_pos - geom_pos).dot(axis_dir), -half_length, half_length)
+                surface_pos = geom_pos + t_axial * axis_dir - geom_data[0] * normal_across
+    return is_smooth, surface_pos
 
 
 @qd.func
@@ -102,28 +88,55 @@ def func_apply_smooth_refinement(
     gb_quat: qd.types.vector(4),
     dyn_info: DynInfo,
     rigid_config: qd.template(),
+    refine_b: qd.template() = True,
 ):
-    """Reconstruct the position and the depth of a contact analytically from its smooth side, if it has one.
+    """Reconstruct the position and the depth of a contact analytically from its smooth sides, if it has any.
 
-    MPR and GJK approximate the curved surface of a smooth primitive by a polytope, so the position and the depth they
-    report are both off. The smooth geom gives in closed form its surface point along the normal of the contact, and
-    the other surface lies half the depth beyond the contact position: the depth becomes the distance between both
-    along the normal, and the position their midpoint. Its lever arm then lies along the normal, and the contacts
-    holding a geom on several faces press it evenly, so that the constraint forces turn no resting geom. A contact of a
-    closed-form detection comes out unchanged.
+    Minkowski portal refinement (MPR) and Gilbert-Johnson-Keerthi (GJK) approximate the curved surface of a smooth
+    primitive by a polytope, so the position and the depth they report are both off, as is a contact of the
+    multi-contact search brought back from the perturbed pose. Each smooth geom gives in closed form its surface point
+    along the normal of the contact, and the surface of a side that is not smooth lies half the depth beyond the
+    contact position: the depth becomes the distance between both surfaces along the normal, and the position their
+    midpoint, or half that depth off the surface of a single smooth side once the depth is clamped. Its lever arm then
+    lies along the normal, and the contacts holding a geom on several faces press it evenly, so that the constraint
+    forces turn no resting geom. A contact of a closed-form detection comes out unchanged.
 
     The contact position must be the midpoint between both surfaces. A negative depth, of surfaces apart, comes out
     signed, and a non-negative one stays non-negative. The normal points from geom B to geom A, and the poses must be in
     the frame of the contact: the detection pose for a contact added directly, the unperturbed pose for a perturbed
     contact of the multi-contact search. Returns the contact position, then the depth.
     """
-    i_g_smooth, surface_pos, normal_g = func_smooth_surface_point(
-        i_ga, i_gb, normal, contact_pos, ga_pos, ga_quat, gb_pos, gb_quat, dyn_info, rigid_config
-    )
-    if i_g_smooth >= 0:
-        depth_refined = normal_g.dot(contact_pos - surface_pos) + 0.5 * penetration
-        penetration = qd.select(penetration < 0.0, depth_refined, qd.max(depth_refined, 0.0))
-        contact_pos = surface_pos + 0.5 * penetration * normal_g
+    if qd.static(not rigid_config.enable_mujoco_compatibility):
+        surface_a = contact_pos - 0.5 * penetration * normal
+        surface_b = contact_pos + 0.5 * penetration * normal
+        is_a_smooth = False
+        is_b_smooth = False
+        # A runtime loop over both sides would carry its locals across iterations, which the reverse pass of the
+        # differentiable narrowphase cannot bound inside its loop over the contacts
+        for i_side in qd.static(range(2 if refine_b else 1)):
+            i_g, geom_pos, geom_quat, normal_g, witness_pos = i_ga, ga_pos, ga_quat, normal, surface_a
+            if qd.static(i_side == 1):
+                i_g, geom_pos, geom_quat, normal_g, witness_pos = i_gb, gb_pos, gb_quat, -normal, surface_b
+            is_smooth, surface_pos = func_smooth_surface_point(
+                i_g, normal_g, witness_pos, geom_pos, geom_quat, dyn_info, rigid_config
+            )
+            if is_smooth:
+                if qd.static(i_side == 0):
+                    is_a_smooth = True
+                    surface_a = surface_pos
+                else:
+                    is_b_smooth = True
+                    surface_b = surface_pos
+        if is_a_smooth or is_b_smooth:
+            depth_refined = normal.dot(surface_b - surface_a)
+            penetration = qd.select(penetration < 0.0, depth_refined, qd.max(depth_refined, 0.0))
+            # The contact lies on the normal through the surface point of the smooth side, or halfway between both
+            # surface points when both sides are smooth, so that it stays the same whichever geom of the pair is A
+            contact_pos = 0.5 * (surface_a + surface_b)
+            if not is_b_smooth:
+                contact_pos = surface_a + 0.5 * penetration * normal
+            elif not is_a_smooth:
+                contact_pos = surface_b - 0.5 * penetration * normal
     return contact_pos, penetration
 
 
@@ -146,18 +159,16 @@ def rotmatx(i0: int, i1: int, i2: int, matin: qd.types.matrix(3, 3), f0: int, f1
 
 
 @qd.func
-def func_collider_reset_env(i_b: int, collider_state: ColliderState, collider_config: qd.template()):
+def func_collider_reset_env(i_b: int, collider_state: ColliderState):
     """Drop what the collision detection of env i_b carries over from the previous steps.
 
     The cache of contact normals and penetrations warm-starts the next detection, which also runs as the first one.
     """
     collider_state.first_time[i_b] = True
 
-    # The contact cache is only held for the convex-convex pairs (see ContactCache in collider/data.py)
-    if qd.static(collider_config.has_non_box_plane_convex_convex):
-        for i_pair in range(collider_state.contact_cache.normal.shape[0]):
-            collider_state.contact_cache.normal[i_pair, i_b] = qd.Vector.zero(gs.qd_float, 3)
-            collider_state.contact_cache.penetration[i_pair, i_b] = 0.0
+    for i_pair in range(collider_state.contact_cache.normal.shape[0]):
+        collider_state.contact_cache.normal[i_pair, i_b] = qd.Vector.zero(gs.qd_float, 3)
+        collider_state.contact_cache.penetration[i_pair, i_b] = 0.0
 
 
 @no_grad
@@ -166,26 +177,31 @@ def collider_kernel_reset(
     envs_idx: qd.types.ndarray(),
     collider_state: ColliderState,
     rigid_config: qd.template(),
-    collider_config: qd.template(),
 ):
     qd.loop_config(serialize=rigid_config.para_level < gs.PARA_LEVEL.ALL)
     for i_b_ in range(envs_idx.shape[0]):
         i_b = envs_idx[i_b_]
-        func_collider_reset_env(i_b, collider_state, collider_config)
+        func_collider_reset_env(i_b, collider_state)
 
 
 @no_grad
 @qd.kernel(fastcache=True)
 def collider_kernel_masked_reset(
     envs_mask: qd.types.ndarray(),
-    collider_state: ColliderState,
+    first_time: qd.Tensor,
+    contact_cache_normal: qd.Tensor,
+    contact_cache_penetration: qd.Tensor,
     rigid_config: qd.template(),
-    collider_config: qd.template(),
 ):
+    # The contact cache is env-first (see Collider._init_collision_fields), so running i_b outer keeps the mask
+    # test warp-uniform, writes each masked environment's pairs contiguously, and folds first_time into one launch.
     qd.loop_config(serialize=rigid_config.para_level < gs.PARA_LEVEL.ALL)
-    for i_b in range(envs_mask.shape[0]):
+    for i_b, i_pair in qd.ndrange(envs_mask.shape[0], contact_cache_normal.shape[0]):
         if envs_mask[i_b]:
-            func_collider_reset_env(i_b, collider_state, collider_config)
+            if i_pair == 0:
+                first_time[i_b] = True
+            contact_cache_normal[i_pair, i_b] = qd.Vector.zero(gs.qd_float, 3)
+            contact_cache_penetration[i_pair, i_b] = 0.0
 
 
 @qd.func
@@ -267,6 +283,8 @@ def func_collider_clear_env(
                         collider_state.contact_data.friction_rolling[n_hib, i_b] = collider_state.contact_data.friction_rolling[i_c, i_b]
                         collider_state.contact_data.sol_params[n_hib, i_b] = collider_state.contact_data.sol_params[i_c, i_b]
                         collider_state.contact_data.force[n_hib, i_b] = collider_state.contact_data.force[i_c, i_b]
+                        if qd.static(rigid_config.enable_torsional_friction):
+                            collider_state.contact_data.torque[n_hib, i_b] = collider_state.contact_data.torque[i_c, i_b]
                         collider_state.contact_data.link_a[n_hib, i_b] = collider_state.contact_data.link_a[i_c, i_b]
                         collider_state.contact_data.link_b[n_hib, i_b] = collider_state.contact_data.link_b[i_c, i_b]
                         # fmt: on
@@ -294,6 +312,8 @@ def func_collider_clear_env(
             collider_state.contact_data.pos[i_c, i_b] = qd.Vector.zero(gs.qd_float, 3)
             collider_state.contact_data.normal[i_c, i_b] = qd.Vector.zero(gs.qd_float, 3)
             collider_state.contact_data.force[i_c, i_b] = qd.Vector.zero(gs.qd_float, 3)
+            if qd.static(rigid_config.enable_torsional_friction):
+                collider_state.contact_data.torque[i_c, i_b] = qd.Vector.zero(gs.qd_float, 3)
 
     if qd.static(rigid_config.use_hibernation):
         collider_state.n_contacts[i_b] = collider_state.n_contacts_hibernated[i_b]
@@ -339,14 +359,13 @@ def kernel_collider_clear(
     dyn_info: DynInfo,
     rigid_info: RigidInfo,
     rigid_config: qd.template(),
-    collider_config: qd.template(),
     reset_warm_start: qd.template(),
 ):
     qd.loop_config(serialize=rigid_config.para_level < gs.PARA_LEVEL.ALL)
     for i_b_ in range(envs_idx.shape[0]):
         i_b = envs_idx[i_b_]
         if qd.static(reset_warm_start):
-            func_collider_reset_env(i_b, collider_state, collider_config)
+            func_collider_reset_env(i_b, collider_state)
         func_collider_clear_env(i_b, dyn_state, collider_state, dyn_info, rigid_info, rigid_config)
         # Only the contacts of the sleepers remain listed, so their links alone keep a contact force
         for i_l in range(dyn_state.links.contact_force.shape[0]):
@@ -362,14 +381,13 @@ def kernel_masked_collider_clear(
     dyn_info: DynInfo,
     rigid_info: RigidInfo,
     rigid_config: qd.template(),
-    collider_config: qd.template(),
     reset_warm_start: qd.template(),
 ):
     qd.loop_config(serialize=rigid_config.para_level < gs.PARA_LEVEL.ALL)
     for i_b in range(envs_mask.shape[0]):
         if envs_mask[i_b]:
             if qd.static(reset_warm_start):
-                func_collider_reset_env(i_b, collider_state, collider_config)
+                func_collider_reset_env(i_b, collider_state)
             func_collider_clear_env(i_b, dyn_state, collider_state, dyn_info, rigid_info, rigid_config)
             # See 'kernel_collider_clear'
             for i_l in range(dyn_state.links.contact_force.shape[0]):
@@ -417,6 +435,55 @@ def collider_kernel_get_contacts(
                 fout[i_c, 1 + j] = collider_state.contact_data.pos[i_col, i_b][j]
                 fout[i_c, 4 + j] = collider_state.contact_data.normal[i_col, i_b][j]
                 fout[i_c, 7 + j] = collider_state.contact_data.force[i_col, i_b][j]
+                if qd.static(rigid_config.enable_torsional_friction):
+                    fout[i_c, 10 + j] = collider_state.contact_data.torque[i_col, i_b][j]
+
+
+@no_grad
+@qd.kernel(fastcache=True)
+def collider_kernel_get_contact_points_padded(
+    iout: qd.types.ndarray(ndim=3),
+    penetration: qd.types.ndarray(ndim=2),
+    vout: qd.types.ndarray(ndim=4),
+    collider_state: ColliderState,
+    rigid_config: qd.template(),
+):
+    """Gather the live contact points of each environment into fixed-capacity padded buffers."""
+    qd.loop_config(serialize=rigid_config.para_level < gs.PARA_LEVEL.ALL)
+    for i_b in range(collider_state.n_contacts.shape[0]):
+        for i_c in range(collider_state.n_contacts[i_b]):
+            i_col = collider_state.contact_sort_idx[i_c, i_b]
+            iout[0, i_b, i_c] = collider_state.contact_data.link_a[i_col, i_b]
+            iout[1, i_b, i_c] = collider_state.contact_data.link_b[i_col, i_b]
+            iout[2, i_b, i_c] = collider_state.contact_data.geom_a[i_col, i_b]
+            iout[3, i_b, i_c] = collider_state.contact_data.geom_b[i_col, i_b]
+            penetration[i_b, i_c] = collider_state.contact_data.penetration[i_col, i_b]
+            pos = collider_state.contact_data.pos[i_col, i_b]
+            normal = collider_state.contact_data.normal[i_col, i_b]
+            for j in qd.static(range(3)):
+                vout[0, i_b, i_c, j] = pos[j]
+                vout[1, i_b, i_c, j] = normal[j]
+
+
+@no_grad
+@qd.kernel(fastcache=True)
+def collider_kernel_get_contact_forces_padded(
+    vout: qd.types.ndarray(ndim=4),
+    collider_state: ColliderState,
+    rigid_config: qd.template(),
+):
+    """Gather the live contact forces (and torques) of each environment into a fixed-capacity padded buffer."""
+    qd.loop_config(serialize=rigid_config.para_level < gs.PARA_LEVEL.ALL)
+    for i_b in range(collider_state.n_contacts.shape[0]):
+        for i_c in range(collider_state.n_contacts[i_b]):
+            i_col = collider_state.contact_sort_idx[i_c, i_b]
+            force = collider_state.contact_data.force[i_col, i_b]
+            for j in qd.static(range(3)):
+                vout[0, i_b, i_c, j] = force[j]
+            if qd.static(rigid_config.enable_torsional_friction):
+                torque = collider_state.contact_data.torque[i_col, i_b]
+                for j in qd.static(range(3)):
+                    vout[1, i_b, i_c, j] = torque[j]
 
 
 @qd.func

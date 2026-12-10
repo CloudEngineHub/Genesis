@@ -33,6 +33,8 @@ SPLIT_NARROWPHASE = "split_narrowphase"
 PERTURBED_SLOTS = "perturbed_slots"
 # The scratch of the link-pair contact pruning, read by the threads of the block running an environment
 PRUNING = "pruning"
+# The contact torque, solved when torsional or rolling friction is enabled
+CONTACT_TORQUE = "contact_torque"
 
 
 class ContactData(
@@ -54,8 +56,13 @@ class ContactData(
     friction_torsional: qd.Tensor = field(float)
     friction_rolling: qd.Tensor = field(float)
     sol_params: qd.Tensor = field((float, 7))
-    # The force is solved from the velocities as well
+    # The force and contact torque (from torsional and rolling friction) are solved from the velocities as well
     force: qd.Tensor = field((float, 3), invalidated_by=(StateChange.GEOMETRY, StateChange.DYNAMICS, StateChange.MODEL))
+    torque: qd.Tensor = field(
+        (float, 3),
+        invalidated_by=(StateChange.GEOMETRY, StateChange.DYNAMICS, StateChange.MODEL),
+        labels=CONTACT_TORQUE,
+    )
     link_a: qd.Tensor = field(int)
     link_b: qd.Tensor = field(int)
     pair_idx: qd.Tensor = field(int)
@@ -211,10 +218,6 @@ class ColliderConfig(Config):
     """The compile-time configuration of the kernels of the collision detection of the rigid solver."""
 
     has_terrain: bool
-    # Whether a convex-convex pair reaches the general narrowphase past the box-box and plane-box specializations: the
-    # split narrowphase on GPU, func_narrow_phase_convex_vs_convex on CPU. It also gates the deterministic contact sort
-    # (see func_sort_contacts). See its resolution in collider.py.
-    has_non_box_plane_convex_convex: bool
     has_convex_specialization: bool
     has_nonconvex_nonterrain: bool
     # Whether the link-pair contact pruning pass is compiled in, see its resolution in collider.py
