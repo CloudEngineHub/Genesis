@@ -972,7 +972,6 @@ class Scene(BuildableMixin, RBC):
         force_field : gs.force_fields.ForceField
             The added force field.
         """
-        force_field.scene = self
         self._sim.add_force_field(force_field)
         return force_field
 
@@ -1643,11 +1642,11 @@ class Scene(BuildableMixin, RBC):
         """
         N = len(qposs)
         density = np.clip(density, 0.0, 1.0)
-        N_new = int(N * density)
-        indices = torch.linspace(0, N - 2, N_new, dtype=int)
+        n_frames = int(N * density)
+        indices = torch.linspace(0, N - 2, n_frames, dtype=int)
 
-        Ts = np.zeros((N_new, 4, 4))
-        for i in range(N_new):
+        Ts = np.zeros((n_frames, 4, 4))
+        for i in range(n_frames):
             pos, quat = self.rigid_solver.forward_kinematics_query(entity, qposs[indices[i]])
             Ts[i] = tensor_to_array(gu.trans_quat_to_T(pos[link_idx], quat[link_idx]))
 
@@ -1779,7 +1778,7 @@ class Scene(BuildableMixin, RBC):
         # physics. Everything else is left out with a warning: what observes or draws the simulation, and every
         # callback. Every solver holds the same force fields, so one solver names them all.
         rejected_kinds = Counter(type(emitter).__name__ for emitter in self._emitters)
-        rejected_kinds.update(type(force_field).__name__ for force_field in self._sim.solvers[0].force_fields.fields)
+        rejected_kinds.update(type(force_field).__name__ for force_field in self._sim.solvers[0]._added_force_fields)
         omitted_kinds = Counter(type(sensor).__name__ for sensor in self.sensors)
         if self._visualizer is not None:
             omitted_kinds.update(type(camera).__name__ for camera in self._visualizer.cameras)

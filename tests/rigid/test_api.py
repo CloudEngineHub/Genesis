@@ -11,6 +11,7 @@ from genesis.engine.state_change import no_read_guard
 from genesis.utils.misc import qd_to_numpy, qd_to_torch, tensor_to_array
 
 from ..utils.assertions import assert_allclose, assert_equal
+from ..utils.misc import no_cuda_sync
 
 
 @pytest.mark.slow  # ~200s
@@ -96,7 +97,7 @@ def test_data_accessor(n_envs, batched, tol):
 
     # 'is_padded' returns a fixed capacity (independent of the live contact count) plus per-env 'n_contacts',
     # with the live prefix identical to the trimmed result, for every (as_tensor, to_torch) and batching.
-    capacity = max(gs_s.collider.collider_info.max_candidate_contacts[None], 1)
+    capacity = max(gs_s.collider.collider_info.max_raw_contacts[None], 1)
     for as_tensor in (False, True):
         for to_torch in (False, True):
             trimmed = gs_s.collider.get_contacts(as_tensor, to_torch, is_padded=False)
@@ -701,16 +702,16 @@ def test_set_root_pose(batch_fixed_verts, relative, show_viewer, tol):
     )
     plain_box = scene.add_entity(
         gs.morphs.Box(
-            pos=(2.0, 0.0, 0.2),
             size=(0.04, 0.04, 0.04),
+            pos=(2.0, 0.0, 0.2),
         ),
     )
     POSED_BOX_POS = (2.0, 0.5, 0.3)
     POSED_BOX_OFFSET_EULER = (0.0, 0.0, 45.0)
     posed_box = scene.add_entity(
         gs.morphs.Box(
-            pos=POSED_BOX_POS,
             size=(0.04, 0.04, 0.04),
+            pos=POSED_BOX_POS,
             offset_pos=(0.0, 0.0, 0.5),
             offset_euler=POSED_BOX_OFFSET_EULER,
         ),
@@ -1183,8 +1184,8 @@ def test_axis_aligned_bounding_boxes(n_envs, coupler_options, enable_collision, 
     )
     cylinder = scene.add_entity(
         gs.morphs.Cylinder(
-            height=0.8,
             radius=0.06,
+            height=0.8,
             pos=(1.0, 0, 0.5),
         ),
     )
@@ -1375,11 +1376,23 @@ def test_reset(
         for actual, continued_ref in zip(resumed_getters, continued_getters):
             assert_allclose(actual, continued_ref, tol=tol)
 
-        # A write of the configuration of an environment leaves the warm starts of the others as they stand
+        # A write of the configuration of an environment leaves the warm starts of the others as they stand, and the
+        # step after it stays on the device.
         scene.reset(state=fallen_state)
         box.set_dofs_position(box.get_dofs_position(envs_idx=[1]), envs_idx=[1])
-        scene.step()
+        with no_cuda_sync():
+            scene.step()
         envs_idx_untouched = [0, 2, 3]
+        for getter, continued_ref in zip(GETTERS, continued_getters):
+            assert_allclose(getter()[envs_idx_untouched], continued_ref[envs_idx_untouched], tol=tol)
+
+        # A zero-copy read/write and the following step stay on the device for a single-element device index tensor.
+        scene.reset(state=fallen_state)
+        env_idx = torch.tensor([1], device=gs.device)
+        with no_cuda_sync() if gs.use_zerocopy else nullcontext():
+            box.set_pos(box.get_pos(envs_idx=env_idx), envs_idx=env_idx)
+        with no_cuda_sync():
+            scene.step()
         for getter, continued_ref in zip(GETTERS, continued_getters):
             assert_allclose(getter()[envs_idx_untouched], continued_ref[envs_idx_untouched], tol=tol)
 
