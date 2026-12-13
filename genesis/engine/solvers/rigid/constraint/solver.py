@@ -135,6 +135,11 @@ if TYPE_CHECKING:
     from genesis.engine.solvers.rigid.rigid_solver import RigidSolver
 
 
+# Cap each multi-block Cholesky wave so active lower-triangle nt_H blocks stay L2-resident and launch grids stay
+# bounded at high env counts, clamped to the scene's upper bound on concurrent above-cap islands.
+_ABOVE_CAP_WAVE_MAX = 32
+
+
 class ConstraintSolver:
     def __init__(self, rigid_solver: "RigidSolver"):
         self._solver = rigid_solver
@@ -182,6 +187,10 @@ class ConstraintSolver:
         n_tile_classes = len(island_tile_caps(config.island_tile_cap_first, config.island_tile_cap_last))
         # A CPU thread, like serialized execution, runs its environments one after the other
         is_env_by_env = config.backend == gs.cpu or config.para_level < gs.PARA_LEVEL.ALL
+        above_cap_wave = 1
+        if config.enable_multiblock_island_factor:
+            n_above_cap_per_env = 1 if config.is_single_island else solver.n_dofs // (config.island_tile_cap_last + 1)
+            above_cap_wave = min(solver.n_envs_ * n_above_cap_per_env, _ABOVE_CAP_WAVE_MAX)
         self.constraint_state = ConstraintState(
             sizes=dict(
                 envs=solver.n_envs_,
@@ -195,6 +204,7 @@ class ConstraintSolver:
                 jac_dofs=min(solver.n_dofs_, max(2, 2 * links_chain_n_dofs.max(initial=0))),
                 noslip_lanes=32 if config.enable_cooperative_noslip else 1,
                 tile_classes=n_tile_classes,
+                above_cap_wave=above_cap_wave,
             ),
             env_first={
                 "cooperative": config.enable_constraint_env_first,
@@ -215,6 +225,7 @@ class ConstraintSolver:
                 rcm=not config.sparse_solve,
                 contact_grouping=not (config.sparse_solve or config.enable_cooperative_constraint_kernels),
                 tiled_island_seed=not (config.enable_tiled_island_seed and not config.is_single_island),
+                multiblock_above_cap=not config.enable_multiblock_island_factor,
                 backward=not solver._requires_grad,
             ),
             requires_grad=solver._requires_grad,
@@ -2821,7 +2832,11 @@ def func_hessian_direct_per_island(
     # rows was already added above.
     if qd.static(rigid_config.enable_elliptic_friction):
         func_add_cone_hessian_block_per_island(
-            i_b, i_island, constraint_state, rigid_config, scale_by_jacobi=rigid_config.enable_jacobi_equilibration
+            i_b,
+            i_island,
+            constraint_state,
+            rigid_config,
+            scale_by_jacobi=rigid_config.enable_jacobi_equilibration,
         )
 
 
@@ -2867,7 +2882,6 @@ def func_assemble_factor_solve_tiled_per_island(
     TileCls: qd.template(),
     tile_size: qd.template(),
     max_dofs: qd.template(),
-    is_last_class: qd.template(),
     write_L: bool,
 ):
     """Barrier-free tiled Cholesky factor + triangular solve of one island's Newton system.
@@ -2878,9 +2892,8 @@ def func_assemble_factor_solve_tiled_per_island(
     below the other (see func_packed_tile_pos), which spares the shared memory of the blocks above the diagonal.
 
     The call serves one size class of islands (see island_tile_caps), its tile of TileCls with tile_size lanes: an
-    island of up to max_dofs dofs factors in the shared tile sh_L of max_dofs rows, and the last class also takes what
-    no tile holds, the islands above max_dofs, which factor in global memory through the island's dof list, a path
-    compiled only where an island can exceed the last cap (see has_island_above_tile_cap in rigid/data.py).
+    island of up to max_dofs dofs factors in the shared tile sh_L of max_dofs rows. Islands wider than the last cap
+    factor in global memory in func_factor_solve_above_cap_per_island instead so they do not reserve sh_L.
 
     nt_H holds the island's Hessian block on entry, assembled or maintained by func_island_hessian_assemble_all. The
     factor above the last cap runs in place, so it consumes the block, which the graph assembles anew every iteration.
@@ -2909,137 +2922,110 @@ def func_assemble_factor_solve_tiled_per_island(
         i_d_range_start = constraint_state.island.dofs_idx[i_d_start, i_b]
         is_contiguous = constraint_state.island.dofs_idx[i_d_start + n_dofs - 1, i_b] == i_d_range_start + n_dofs - 1
 
-    # Retry with a growing relative diagonal shift (H + shift * diag(H)) whenever any Cholesky pivot cancels below
-    # EPS * max(H_ii, EPS), discarding the partial factor rather than flooring pivots, so every accepted L is an exact
-    # SPD Cholesky factor with |L_ij| <= sqrt((1 + shift) * H_ii).
-    MAX_RETRIES = qd.static(12)
-
     # The island's gathered DOFs are ascending, so the block is contiguous iff first and last span exactly n_dofs
-    # indices. Within the class the block is staged into the shared tile, by tile copies when contiguous and gathered
-    # through dofs_idx otherwise, and factored there in place (fused factor + solve). Above the largest class the block
-    # factors in nt_H global (no shared-memory DOF cap), so even the largest island avoids a serial scalar solve.
-    # Quadrants forbids `return` inside a runtime branch, so these are an if/elif.
-    if n_dofs <= qd.static(max_dofs):
-        # --- Stage the lower triangle of the island block into sh_L (local indices) ---
-        # Staged outside the retry loop to keep the unrolled global-load addresses dead before the register-tiled
-        # Cholesky. Retries re-stage through a compact scalar loop below.
-        n_blocks = (n_dofs + TILE_DIM - 1) // TILE_DIM
-        if is_contiguous:
-            for k_blk in range(n_blocks):
-                k_blk_lo = k_blk * TILE_DIM
-                k_blk_hi = qd.min(k_blk_lo + TILE_DIM, n_dofs)
-                for i_blk in range(k_blk, n_blocks):
-                    i_blk_lo = i_blk * TILE_DIM
-                    i_blk_hi = qd.min(i_blk_lo + TILE_DIM, n_dofs)
-                    H_ik = TileCls.zeros(dtype=gs.qd_float)
-                    H_ik[:] = constraint_state.nt_H[
-                        i_b,
-                        i_d_range_start + i_blk_lo : i_d_range_start + i_blk_hi,
-                        i_d_range_start + k_blk_lo : i_d_range_start + k_blk_hi,
-                    ]
-                    i_tile_row, _ = func_packed_tile_pos(i_blk_lo, k_blk_lo, TILE_DIM, max_dofs)
-                    sh_L[i_tile_row : i_tile_row + i_blk_hi - i_blk_lo, 0 : k_blk_hi - k_blk_lo] = H_ik
-        else:
-            n_entries = n_dofs * (n_dofs + 1) // 2
-            i_flat = tid
-            while i_flat < n_entries:
-                i_d_, j_d_ = func_linear_to_lower_tri(i_flat)
+    # indices. Stage the lower triangle into sh_L (tile copies when contiguous, gathered through dofs_idx otherwise),
+    # outside the retry path so global-load addresses stay dead before the register-tiled Cholesky.
+    n_blocks = (n_dofs + TILE_DIM - 1) // TILE_DIM
+    if is_contiguous:
+        for k_blk in range(n_blocks):
+            k_blk_lo = k_blk * TILE_DIM
+            k_blk_hi = qd.min(k_blk_lo + TILE_DIM, n_dofs)
+            for i_blk in range(k_blk, n_blocks):
+                i_blk_lo = i_blk * TILE_DIM
+                i_blk_hi = qd.min(i_blk_lo + TILE_DIM, n_dofs)
+                H_ik = TileCls.zeros(dtype=gs.qd_float)
+                H_ik[:] = constraint_state.nt_H[
+                    i_b,
+                    i_d_range_start + i_blk_lo : i_d_range_start + i_blk_hi,
+                    i_d_range_start + k_blk_lo : i_d_range_start + k_blk_hi,
+                ]
+                i_tile_row, _ = func_packed_tile_pos(i_blk_lo, k_blk_lo, TILE_DIM, max_dofs)
+                sh_L[i_tile_row : i_tile_row + i_blk_hi - i_blk_lo, 0 : k_blk_hi - k_blk_lo] = H_ik
+    else:
+        n_entries = n_dofs * (n_dofs + 1) // 2
+        i_flat = tid
+        while i_flat < n_entries:
+            i_d_, j_d_ = func_linear_to_lower_tri(i_flat)
+            i_d = constraint_state.island.dofs_idx[i_d_start + i_d_, i_b]
+            j_d = constraint_state.island.dofs_idx[i_d_start + j_d_, i_b]
+            i_tile_row, i_tile_col = func_packed_tile_pos(i_d_, j_d_, TILE_DIM, max_dofs)
+            sh_L[i_tile_row, i_tile_col] = constraint_state.nt_H[i_b, i_d, j_d]
+            i_flat = i_flat + TILE_DIM
+    qd.simt.block.sync()
+
+    # Save unfactored diagonals in shared memory before in-place Cholesky overwrites them so nt_H stays dead
+    # across the register-tiled factorization.
+    sh_diag = qd.simt.block.SharedArray((max_dofs,), gs.qd_float)
+    N_DOFS_PER_LANE = qd.static((max_dofs + TILE_DIM - 1) // TILE_DIM)
+    for i in qd.static(range(N_DOFS_PER_LANE)):
+        i_d_ = i * TILE_DIM + tid
+        if i_d_ < n_dofs:
+            i_tile_row, i_tile_col = func_packed_tile_pos(i_d_, i_d_, TILE_DIM, max_dofs)
+            sh_diag[i_d_] = sh_L[i_tile_row, i_tile_col]
+
+    # --- Blocked left-looking Cholesky in place in sh_L (register tiles, no block sync) ---
+    # Column block k_blk reads its own blocks of H once, before it overwrites them with L, and the prior
+    # columns it subtracts already hold L, so the factor needs no second buffer.
+    for k_blk in range(n_blocks):
+        k_blk_lo = k_blk * TILE_DIM
+        k_blk_hi = qd.min(k_blk_lo + TILE_DIM, n_dofs)
+        n_dofs_k_blk = k_blk_hi - k_blk_lo
+        i_tile_row_kk, _ = func_packed_tile_pos(k_blk_lo, k_blk_lo, TILE_DIM, max_dofs)
+        L_kk = TileCls.eye(dtype=gs.qd_float)
+        L_kk[:] = sh_L[i_tile_row_kk : i_tile_row_kk + n_dofs_k_blk, 0:n_dofs_k_blk]
+        for j_blk in range(k_blk):
+            i_tile_row_kj, _ = func_packed_tile_pos(k_blk_lo, j_blk * TILE_DIM, TILE_DIM, max_dofs)
+            for j_d_ in range(TILE_DIM):
+                col_k = sh_L[i_tile_row_kj : i_tile_row_kj + n_dofs_k_blk, j_d_]
+                L_kk -= qd.outer(col_k, col_k)
+        L_kk.cholesky_(gs.qd_float(0.0))
+        for i_blk in range(k_blk + 1, n_blocks):
+            i_blk_lo = i_blk * TILE_DIM
+            n_dofs_i_blk = qd.min(i_blk_lo + TILE_DIM, n_dofs) - i_blk_lo
+            i_tile_row_ik, _ = func_packed_tile_pos(i_blk_lo, k_blk_lo, TILE_DIM, max_dofs)
+            L_ik = TileCls.zeros(dtype=gs.qd_float)
+            L_ik[:] = sh_L[i_tile_row_ik : i_tile_row_ik + n_dofs_i_blk, 0:n_dofs_k_blk]
+            for j_blk in range(k_blk):
+                i_tile_row_ij, _ = func_packed_tile_pos(i_blk_lo, j_blk * TILE_DIM, TILE_DIM, max_dofs)
+                i_tile_row_kj, _ = func_packed_tile_pos(k_blk_lo, j_blk * TILE_DIM, TILE_DIM, max_dofs)
+                for j_d_ in range(TILE_DIM):
+                    col_i = sh_L[i_tile_row_ij : i_tile_row_ij + n_dofs_i_blk, j_d_]
+                    col_k = sh_L[i_tile_row_kj : i_tile_row_kj + n_dofs_k_blk, j_d_]
+                    L_ik -= qd.outer(col_i, col_k)
+            L_kk.solve_triangular_(L_ik)
+            sh_L[i_tile_row_ik : i_tile_row_ik + n_dofs_i_blk, 0:n_dofs_k_blk] = L_ik
+        sh_L[i_tile_row_kk : i_tile_row_kk + n_dofs_k_blk, 0:n_dofs_k_blk] = L_kk
+
+    # Check all diagonal pivots once after Cholesky (when L_kk/L_ik are dead) while staging grad into x.
+    # Any pivot <= EPS * max(H_ii, EPS) (including 0 or NaN from upstream breakdown) defers to the cold retry pass.
+    qd.simt.block.sync()
+    x = qd.Vector.zero(gs.qd_float, N_DOFS_PER_LANE)
+    is_lane_indefinite = False
+    for i in qd.static(range(N_DOFS_PER_LANE)):
+        i_d_ = i * TILE_DIM + tid
+        if i_d_ < n_dofs:
+            i_d = i_d_
+            if qd.static(not rigid_config.is_single_island):
                 i_d = constraint_state.island.dofs_idx[i_d_start + i_d_, i_b]
-                j_d = constraint_state.island.dofs_idx[i_d_start + j_d_, i_b]
-                i_tile_row, i_tile_col = func_packed_tile_pos(i_d_, j_d_, TILE_DIM, max_dofs)
-                sh_L[i_tile_row, i_tile_col] = constraint_state.nt_H[i_b, i_d, j_d]
-                i_flat = i_flat + TILE_DIM
-        qd.simt.block.sync()
-
-        diag_shift = gs.qd_float(0.0)
-        for _i_retry in range(MAX_RETRIES):
-            if diag_shift > 0.0:
-                n_entries = n_dofs * (n_dofs + 1) // 2
-                i_flat = tid
-                while i_flat < n_entries:
-                    i_d_, j_d_ = func_linear_to_lower_tri(i_flat)
-                    i_d = i_d_
-                    j_d = j_d_
-                    if qd.static(not rigid_config.is_single_island):
-                        i_d = constraint_state.island.dofs_idx[i_d_start + i_d_, i_b]
-                        j_d = constraint_state.island.dofs_idx[i_d_start + j_d_, i_b]
-                    val = constraint_state.nt_H[i_b, i_d, j_d]
-                    if i_d_ == j_d_:
-                        val = val * (1.0 + diag_shift)
-                    i_tile_row, i_tile_col = func_packed_tile_pos(i_d_, j_d_, TILE_DIM, max_dofs)
-                    sh_L[i_tile_row, i_tile_col] = val
-                    i_flat = i_flat + TILE_DIM
-                qd.simt.block.sync()
-
-            # --- Blocked left-looking Cholesky in place in sh_L (register tiles, no block sync) ---
-            # Column block k_blk reads its own blocks of H once, before it overwrites them with L, and the prior
-            # columns it subtracts already hold L, so the factor needs no second buffer.
-            is_indefinite = False
-            for k_blk in range(n_blocks):
-                k_blk_lo = k_blk * TILE_DIM
-                k_blk_hi = qd.min(k_blk_lo + TILE_DIM, n_dofs)
-                n_dofs_k_blk = k_blk_hi - k_blk_lo
-                i_tile_row_kk, _ = func_packed_tile_pos(k_blk_lo, k_blk_lo, TILE_DIM, max_dofs)
-                L_kk = TileCls.eye(dtype=gs.qd_float)
-                L_kk[:] = sh_L[i_tile_row_kk : i_tile_row_kk + n_dofs_k_blk, 0:n_dofs_k_blk]
-                for j_blk in range(k_blk):
-                    i_tile_row_kj, _ = func_packed_tile_pos(k_blk_lo, j_blk * TILE_DIM, TILE_DIM, max_dofs)
-                    for j_d_ in range(TILE_DIM):
-                        col_k = sh_L[i_tile_row_kj : i_tile_row_kj + n_dofs_k_blk, j_d_]
-                        L_kk -= qd.outer(col_k, col_k)
-                # Reject any pivot below EPS * max(H_ii, EPS) and abort before panel updates (no flooring).
-                H_ii = gs.qd_float(1.0)
-                if tid < n_dofs_k_blk:
-                    H_ii = sh_L[i_tile_row_kk + tid, tid]
-                pivot_tol = EPS * qd.max(H_ii, EPS)
-                L_kk.cholesky_(gs.qd_float(0.0))
-                sh_L[i_tile_row_kk : i_tile_row_kk + n_dofs_k_blk, 0:n_dofs_k_blk] = L_kk
-                L_diag = gs.qd_float(1.0)
-                if tid < n_dofs_k_blk:
-                    L_diag = sh_L[i_tile_row_kk + tid, tid]
-                is_lane_indefinite = tid < n_dofs_k_blk and not (L_diag > 0.0 and L_diag**2 > pivot_tol)
-                is_indefinite = qd.simt.subgroup.any_true_tiled(is_lane_indefinite, LOG2_TILE_DIM) != 0
-                if is_indefinite:
-                    break
-                for i_blk in range(k_blk + 1, n_blocks):
-                    i_blk_lo = i_blk * TILE_DIM
-                    n_dofs_i_blk = qd.min(i_blk_lo + TILE_DIM, n_dofs) - i_blk_lo
-                    i_tile_row_ik, _ = func_packed_tile_pos(i_blk_lo, k_blk_lo, TILE_DIM, max_dofs)
-                    L_ik = TileCls.zeros(dtype=gs.qd_float)
-                    L_ik[:] = sh_L[i_tile_row_ik : i_tile_row_ik + n_dofs_i_blk, 0:n_dofs_k_blk]
-                    for j_blk in range(k_blk):
-                        i_tile_row_ij, _ = func_packed_tile_pos(i_blk_lo, j_blk * TILE_DIM, TILE_DIM, max_dofs)
-                        i_tile_row_kj, _ = func_packed_tile_pos(k_blk_lo, j_blk * TILE_DIM, TILE_DIM, max_dofs)
-                        for j_d_ in range(TILE_DIM):
-                            col_i = sh_L[i_tile_row_ij : i_tile_row_ij + n_dofs_i_blk, j_d_]
-                            col_k = sh_L[i_tile_row_kj : i_tile_row_kj + n_dofs_k_blk, j_d_]
-                            L_ik -= qd.outer(col_i, col_k)
-                    L_kk.solve_triangular_(L_ik)
-                    sh_L[i_tile_row_ik : i_tile_row_ik + n_dofs_i_blk, 0:n_dofs_k_blk] = L_ik
-
-            if not is_indefinite:
-                break
-            diag_shift = func_next_cholesky_shift(diag_shift, n_dofs, EPS)
-            qd.simt.block.sync()
-
+            H_ii = sh_diag[i_d_]
+            i_tile_row, i_tile_col = func_packed_tile_pos(i_d_, i_d_, TILE_DIM, max_dofs)
+            L_diag = sh_L[i_tile_row, i_tile_col]
+            if not (L_diag > 0.0 and L_diag * L_diag > EPS * qd.max(H_ii, EPS)):
+                is_lane_indefinite = True
+            x[i] = constraint_state.grad[i_d, i_b]
+            # L factors the scaled block, so the solve wraps with nt_jacobi (see constraint/data.py).
+            if qd.static(rigid_config.enable_jacobi_equilibration):
+                x[i] = x[i] * constraint_state.nt_jacobi[i_d, i_b]
+    is_indefinite = qd.simt.subgroup.any_true_tiled(is_lane_indefinite, LOG2_TILE_DIM) != 0
+    if is_indefinite:
+        if tid == 0:
+            constraint_state.island.is_factor_shifted[i_island, i_b] = True
+            constraint_state.has_indefinite_island[None] = 1
+    else:
         # --- Triangular solve grad -> Mgrad from sh_L (local indices; grad/Mgrad global through dofs_idx) ---
         # Column-oriented substitutions on registers: lane tid holds rows tid + i * TILE_DIM of the vector, the lane
         # owning row j solves it and broadcasts it, and every lane removes its contribution from the rows it holds. A
         # step costs one broadcast and one multiply-add per row held, the substitutions being latency-bound here.
-        N_DOFS_PER_LANE = qd.static((max_dofs + TILE_DIM - 1) // TILE_DIM)
-        x = qd.Vector.zero(gs.qd_float, N_DOFS_PER_LANE)
-        for i in qd.static(range(N_DOFS_PER_LANE)):
-            i_d_ = i * TILE_DIM + tid
-            if i_d_ < n_dofs:
-                i_d = i_d_
-                if qd.static(not rigid_config.is_single_island):
-                    i_d = constraint_state.island.dofs_idx[i_d_start + i_d_, i_b]
-                x[i] = constraint_state.grad[i_d, i_b]
-                # L factors the scaled block, so the solve wraps with nt_jacobi (see constraint/data.py).
-                if qd.static(rigid_config.enable_jacobi_equilibration):
-                    x[i] = x[i] * constraint_state.nt_jacobi[i_d, i_b]
-        # The substitutions read rows of sh_L the factor wrote from other lanes
-        qd.simt.block.sync()
         # Forward substitution L y = grad, then backward substitution L^T x = y, the direction resolved at compile time
         # so that each step carries a single update.
         for i_pass in qd.static(range(2)):
@@ -3078,9 +3064,9 @@ def func_assemble_factor_solve_tiled_per_island(
         # Persist the factor: store L's lower triangle (local sh_L) at the island's global dof rows and columns of
         # nt_H so a caller that reads L from nt_H instead of re-factoring (the monolith's incremental rank-1
         # iterations, see func_cholesky_solve_per_island) finds it there.
+        if tid == 0:
+            constraint_state.island.is_factor_shifted[i_island, i_b] = False
         if write_L:
-            if tid == 0:
-                constraint_state.island.is_factor_shifted[i_island, i_b] = diag_shift > 0.0
             i_d_ = tid
             while i_d_ < n_dofs:
                 i_d = i_d_
@@ -3094,142 +3080,144 @@ def func_assemble_factor_solve_tiled_per_island(
                     constraint_state.nt_H[i_b, i_d, j_d] = sh_L[i_tile_row, i_tile_col]
                 i_d_ = i_d_ + TILE_DIM
             qd.simt.block.sync()
-    elif qd.static(is_last_class and rigid_config.has_island_above_tile_cap):
-        # Island above the last cap: the same register-tiled left-looking Cholesky with L kept in nt_H global, so there
-        # is no dof cap, then a TILE_DIM-threaded triangular solve reading L from nt_H with Mgrad as the working vector.
-        # Every row and column of the block is reached through the island's dof list, so a scattered island factors the
-        # same way as a contiguous one (whose list is an offset, see func_list_item). The tile slice loads take one
-        # contiguous range, so the tiles load and store their rows register by register, lane tid holding row tid (the
-        # tile's r field). block_dim == TILE_DIM == one subgroup, so the cooperative tile accesses are lockstep and no
-        # block.sync separates the column blocks.
-        i_d_range_start = constraint_state.island.dof_range_start[i_island, i_b]
-        n_blocks = (n_dofs + TILE_DIM - 1) // TILE_DIM
-        diag_shift = gs.qd_float(0.0)
-        for i_retry in range(MAX_RETRIES):
-            if i_retry > 0:
-                qd.simt.block.sync()
-                if tid == 0:
-                    func_hessian_direct_per_island(i_b, i_island, constraint_state, rigid_info, rigid_config)
-                qd.simt.block.sync()
-                for i_blk in range(n_blocks):
-                    i_d_ = i_blk * TILE_DIM + tid
-                    if i_d_ < n_dofs:
-                        i_d = func_list_item(constraint_state.island.dofs_idx, i_d_, i_d_start, i_d_range_start, i_b)
-                        constraint_state.nt_H[i_b, i_d, i_d] = constraint_state.nt_H[i_b, i_d, i_d] * (1.0 + diag_shift)
-                qd.simt.block.sync()
-            is_indefinite = False
-            for k_blk in range(n_blocks):
-                k_blk_lo = k_blk * TILE_DIM
-                n_dofs_k_blk = qd.min(TILE_DIM, n_dofs - k_blk_lo)
-                k_d = func_list_item(
-                    constraint_state.island.dofs_idx,
-                    qd.min(k_blk_lo + tid, n_dofs - 1),
-                    i_d_start,
-                    i_d_range_start,
-                    i_b,
-                )
-                L_kk = TileCls.eye(dtype=gs.qd_float)
-                if tid < n_dofs_k_blk:
-                    for i in qd.static(range(TILE_DIM)):
-                        if i < n_dofs_k_blk:
-                            j_d = func_list_item(
-                                constraint_state.island.dofs_idx, k_blk_lo + i, i_d_start, i_d_range_start, i_b
-                            )
-                            L_kk.r[i] = constraint_state.nt_H[i_b, k_d, j_d]
-                for j_blk in range(k_blk):
-                    j_blk_lo = j_blk * TILE_DIM
-                    for j_d_ in range(TILE_DIM):
-                        j_d = func_list_item(
-                            constraint_state.island.dofs_idx, j_blk_lo + j_d_, i_d_start, i_d_range_start, i_b
-                        )
-                        col_k = gs.qd_float(0.0)
-                        if tid < n_dofs_k_blk:
-                            col_k = constraint_state.nt_H[i_b, k_d, j_d]
-                        L_kk -= qd.outer(col_k, col_k)
-                # Reject any pivot below EPS * max(H_ii, EPS) and abort before panel updates (no flooring).
-                H_ii = gs.qd_float(1.0)
-                if tid < n_dofs_k_blk:
-                    H_ii = constraint_state.nt_H[i_b, k_d, k_d]
-                pivot_tol = EPS * qd.max(H_ii, EPS)
-                L_kk.cholesky_(gs.qd_float(0.0))
-                is_lane_indefinite = False
-                if tid < n_dofs_k_blk:
-                    for i in qd.static(range(TILE_DIM)):
-                        if i < n_dofs_k_blk:
-                            j_d = func_list_item(
-                                constraint_state.island.dofs_idx, k_blk_lo + i, i_d_start, i_d_range_start, i_b
-                            )
-                            constraint_state.nt_H[i_b, k_d, j_d] = L_kk.r[i]
-                    L_diag = constraint_state.nt_H[i_b, k_d, k_d]
-                    if not (L_diag > 0.0 and L_diag**2 > pivot_tol):
-                        is_lane_indefinite = True
-                is_indefinite = qd.simt.subgroup.any_true_tiled(is_lane_indefinite, LOG2_TILE_DIM) != 0
-                if is_indefinite:
-                    break
-                # Every column of block k_blk lies inside the island, k_blk coming before i_blk.
-                for i_blk in range(k_blk + 1, n_blocks):
-                    i_blk_lo = i_blk * TILE_DIM
-                    n_dofs_i_blk = qd.min(TILE_DIM, n_dofs - i_blk_lo)
-                    i_d = func_list_item(
-                        constraint_state.island.dofs_idx,
-                        qd.min(i_blk_lo + tid, n_dofs - 1),
-                        i_d_start,
-                        i_d_range_start,
-                        i_b,
+
+
+@qd.func
+def func_factor_solve_above_cap_per_island(
+    i_b: int,
+    i_island: int,
+    tid: int,
+    constraint_state: ConstraintState,
+    rigid_info: RigidInfo,
+    rigid_config: qd.template(),
+    TileCls: qd.template(),
+    tile_size: qd.template(),
+):
+    """Factor and solve one oversized island's Newton system in place in global memory.
+
+    Uses register-tiled Cholesky without shared-memory staging so blocks running above-cap islands keep high
+    streaming multiprocessor (SM) occupancy.
+    """
+    TILE_DIM = qd.static(tile_size)
+    LOG2_TILE_DIM = qd.static(TILE_DIM.bit_length() - 1)
+    EPS = rigid_info.EPS[None]
+    n_dofs = constraint_state.island.dof_slices.n_items[i_island, i_b]
+    if qd.static(rigid_config.is_single_island):
+        n_dofs = constraint_state.nt_H.shape[1]
+    i_d_start = constraint_state.island.dof_slices.start[i_island, i_b]
+    i_d_range_start = constraint_state.island.dof_range_start[i_island, i_b]
+    n_blocks = (n_dofs + TILE_DIM - 1) // TILE_DIM
+    is_indefinite = False
+    for k_blk in range(n_blocks):
+        k_blk_lo = k_blk * TILE_DIM
+        n_dofs_k_blk = qd.min(TILE_DIM, n_dofs - k_blk_lo)
+        k_d = func_list_item(
+            constraint_state.island.dofs_idx,
+            qd.min(k_blk_lo + tid, n_dofs - 1),
+            i_d_start,
+            i_d_range_start,
+            i_b,
+        )
+        L_kk = TileCls.eye(dtype=gs.qd_float)
+        if tid < n_dofs_k_blk:
+            for i in qd.static(range(TILE_DIM)):
+                if i < n_dofs_k_blk:
+                    j_d = func_list_item(
+                        constraint_state.island.dofs_idx, k_blk_lo + i, i_d_start, i_d_range_start, i_b
                     )
-                    L_ik = TileCls.zeros(dtype=gs.qd_float)
+                    L_kk.r[i] = constraint_state.nt_H[i_b, k_d, j_d]
+        for j_blk in range(k_blk):
+            j_blk_lo = j_blk * TILE_DIM
+            for j_d_ in range(TILE_DIM):
+                j_d = func_list_item(constraint_state.island.dofs_idx, j_blk_lo + j_d_, i_d_start, i_d_range_start, i_b)
+                col_k = gs.qd_float(0.0)
+                if tid < n_dofs_k_blk:
+                    col_k = constraint_state.nt_H[i_b, k_d, j_d]
+                L_kk -= qd.outer(col_k, col_k)
+        # Reject any pivot below EPS * max(H_ii, EPS) and abort before panel updates (no flooring).
+        H_ii = gs.qd_float(1.0)
+        if tid < n_dofs_k_blk:
+            H_ii = constraint_state.nt_H[i_b, k_d, k_d]
+        pivot_tol = EPS * qd.max(H_ii, EPS)
+        L_kk.cholesky_(gs.qd_float(0.0))
+        is_lane_indefinite = False
+        if tid < n_dofs_k_blk:
+            for i in qd.static(range(TILE_DIM)):
+                if i < n_dofs_k_blk:
+                    j_d = func_list_item(
+                        constraint_state.island.dofs_idx, k_blk_lo + i, i_d_start, i_d_range_start, i_b
+                    )
+                    constraint_state.nt_H[i_b, k_d, j_d] = L_kk.r[i]
+            L_diag = constraint_state.nt_H[i_b, k_d, k_d]
+            if not (L_diag > 0.0 and L_diag**2 > pivot_tol):
+                is_lane_indefinite = True
+        is_indefinite = qd.simt.subgroup.any_true_tiled(is_lane_indefinite, LOG2_TILE_DIM) != 0
+        if is_indefinite:
+            break
+        # Every column of block k_blk lies inside the island, k_blk coming before i_blk.
+        for i_blk in range(k_blk + 1, n_blocks):
+            i_blk_lo = i_blk * TILE_DIM
+            n_dofs_i_blk = qd.min(TILE_DIM, n_dofs - i_blk_lo)
+            i_d = func_list_item(
+                constraint_state.island.dofs_idx,
+                qd.min(i_blk_lo + tid, n_dofs - 1),
+                i_d_start,
+                i_d_range_start,
+                i_b,
+            )
+            L_ik = TileCls.zeros(dtype=gs.qd_float)
+            if tid < n_dofs_i_blk:
+                for i in qd.static(range(TILE_DIM)):
+                    j_d = func_list_item(
+                        constraint_state.island.dofs_idx, k_blk_lo + i, i_d_start, i_d_range_start, i_b
+                    )
+                    L_ik.r[i] = constraint_state.nt_H[i_b, i_d, j_d]
+            for j_blk in range(k_blk):
+                j_blk_lo = j_blk * TILE_DIM
+                for j_d_ in range(TILE_DIM):
+                    j_d = func_list_item(
+                        constraint_state.island.dofs_idx, j_blk_lo + j_d_, i_d_start, i_d_range_start, i_b
+                    )
+                    col_i = gs.qd_float(0.0)
                     if tid < n_dofs_i_blk:
-                        for i in qd.static(range(TILE_DIM)):
-                            j_d = func_list_item(
-                                constraint_state.island.dofs_idx, k_blk_lo + i, i_d_start, i_d_range_start, i_b
-                            )
-                            L_ik.r[i] = constraint_state.nt_H[i_b, i_d, j_d]
-                    for j_blk in range(k_blk):
-                        j_blk_lo = j_blk * TILE_DIM
-                        for j_d_ in range(TILE_DIM):
-                            j_d = func_list_item(
-                                constraint_state.island.dofs_idx, j_blk_lo + j_d_, i_d_start, i_d_range_start, i_b
-                            )
-                            col_i = gs.qd_float(0.0)
-                            if tid < n_dofs_i_blk:
-                                col_i = constraint_state.nt_H[i_b, i_d, j_d]
-                            col_k = constraint_state.nt_H[i_b, k_d, j_d]
-                            L_ik -= qd.outer(col_i, col_k)
-                    L_kk.solve_triangular_(L_ik)
-                    if tid < n_dofs_i_blk:
-                        for i in qd.static(range(TILE_DIM)):
-                            j_d = func_list_item(
-                                constraint_state.island.dofs_idx, k_blk_lo + i, i_d_start, i_d_range_start, i_b
-                            )
-                            constraint_state.nt_H[i_b, i_d, j_d] = L_ik.r[i]
-            if not is_indefinite:
-                break
-            diag_shift = func_next_cholesky_shift(diag_shift, n_dofs, EPS)
-        if write_L and tid == 0:
-            constraint_state.island.is_factor_shifted[i_island, i_b] = diag_shift > 0.0
+                        col_i = constraint_state.nt_H[i_b, i_d, j_d]
+                    col_k = constraint_state.nt_H[i_b, k_d, j_d]
+                    L_ik -= qd.outer(col_i, col_k)
+            L_kk.solve_triangular_(L_ik)
+            if tid < n_dofs_i_blk:
+                for i in qd.static(range(TILE_DIM)):
+                    j_d = func_list_item(
+                        constraint_state.island.dofs_idx, k_blk_lo + i, i_d_start, i_d_range_start, i_b
+                    )
+                    constraint_state.nt_H[i_b, i_d, j_d] = L_ik.r[i]
+    if is_indefinite:
+        if tid == 0:
+            constraint_state.island.is_factor_shifted[i_island, i_b] = True
+            constraint_state.has_indefinite_island[None] = 1
+    else:
+        if tid == 0:
+            constraint_state.island.is_factor_shifted[i_island, i_b] = False
         qd.simt.block.sync()
 
-        # Triangular solve L L^T x = grad -> Mgrad, reading L from nt_H. Mgrad is the working vector (no shared tile,
-        # so no dof cap); the TILE_DIM threads stripe each row's dot product and lane 0 writes the solved entry.
-        j_d_ = tid
-        while j_d_ < n_dofs:
-            j_d = func_list_item(constraint_state.island.dofs_idx, j_d_, i_d_start, i_d_range_start, i_b)
-            constraint_state.Mgrad[j_d, i_b] = constraint_state.grad[j_d, i_b]
-            # L factors the scaled block, so the solve wraps with nt_jacobi (see constraint/data.py).
-            if qd.static(rigid_config.enable_jacobi_equilibration):
-                constraint_state.Mgrad[j_d, i_b] = (
-                    constraint_state.grad[j_d, i_b] * constraint_state.nt_jacobi[j_d, i_b]
-                )
-            j_d_ = j_d_ + TILE_DIM
+        # Triangular solve L L^T x = grad -> Mgrad, reading L from nt_H with Mgrad as the working vector. The TILE_DIM
+        # threads stripe each row's dot product and lane 0 writes the solved entry.
+        for i_chunk_ in range((n_dofs + TILE_DIM - 1) // TILE_DIM):
+            j_d_ = i_chunk_ * TILE_DIM + tid
+            if j_d_ < n_dofs:
+                j_d = func_list_item(constraint_state.island.dofs_idx, j_d_, i_d_start, i_d_range_start, i_b)
+                val = constraint_state.grad[j_d, i_b]
+                if qd.static(rigid_config.enable_jacobi_equilibration):
+                    val *= constraint_state.nt_jacobi[j_d, i_b]
+                constraint_state.Mgrad[j_d, i_b] = val
         qd.simt.block.sync()
         for i_d_ in range(n_dofs):
             i_d = func_list_item(constraint_state.island.dofs_idx, i_d_, i_d_start, i_d_range_start, i_b)
             dot = gs.qd_float(0.0)
-            j_d_ = tid
-            while j_d_ < i_d_:
-                j_d = func_list_item(constraint_state.island.dofs_idx, j_d_, i_d_start, i_d_range_start, i_b)
-                dot = dot + constraint_state.nt_H[i_b, i_d, j_d] * constraint_state.Mgrad[j_d, i_b]
-                j_d_ = j_d_ + TILE_DIM
+            for j_chunk_ in range((i_d_ + TILE_DIM - 1) // TILE_DIM):
+                j_d_ = j_chunk_ * TILE_DIM + tid
+                if j_d_ < i_d_:
+                    j_d = func_list_item(constraint_state.island.dofs_idx, j_d_, i_d_start, i_d_range_start, i_b)
+                    dot += constraint_state.nt_H[i_b, i_d, j_d] * constraint_state.Mgrad[j_d, i_b]
             dot = su.qd_block_sum(dot, LOG2_TILE_DIM)
             if tid == 0:
                 constraint_state.Mgrad[i_d, i_b] = (constraint_state.Mgrad[i_d, i_b] - dot) / constraint_state.nt_H[
@@ -3240,11 +3228,11 @@ def func_assemble_factor_solve_tiled_per_island(
             i_d_ = n_dofs - 1 - i_d_rev_
             i_d = func_list_item(constraint_state.island.dofs_idx, i_d_, i_d_start, i_d_range_start, i_b)
             dot = gs.qd_float(0.0)
-            j_d_ = i_d_ + 1 + tid
-            while j_d_ < n_dofs:
-                j_d = func_list_item(constraint_state.island.dofs_idx, j_d_, i_d_start, i_d_range_start, i_b)
-                dot = dot + constraint_state.nt_H[i_b, j_d, i_d] * constraint_state.Mgrad[j_d, i_b]
-                j_d_ = j_d_ + TILE_DIM
+            for j_chunk_ in range((n_dofs - i_d_ - 1 + TILE_DIM - 1) // TILE_DIM):
+                j_d_ = i_d_ + 1 + j_chunk_ * TILE_DIM + tid
+                if j_d_ < n_dofs:
+                    j_d = func_list_item(constraint_state.island.dofs_idx, j_d_, i_d_start, i_d_range_start, i_b)
+                    dot += constraint_state.nt_H[i_b, j_d, i_d] * constraint_state.Mgrad[j_d, i_b]
             dot = su.qd_block_sum(dot, LOG2_TILE_DIM)
             if tid == 0:
                 constraint_state.Mgrad[i_d, i_b] = (constraint_state.Mgrad[i_d, i_b] - dot) / constraint_state.nt_H[
@@ -3252,13 +3240,13 @@ def func_assemble_factor_solve_tiled_per_island(
                 ]
             qd.simt.block.sync()
         if qd.static(rigid_config.enable_jacobi_equilibration):
-            j_d_ = tid
-            while j_d_ < n_dofs:
-                j_d = func_list_item(constraint_state.island.dofs_idx, j_d_, i_d_start, i_d_range_start, i_b)
-                constraint_state.Mgrad[j_d, i_b] = (
-                    constraint_state.Mgrad[j_d, i_b] * constraint_state.nt_jacobi[j_d, i_b]
-                )
-                j_d_ = j_d_ + TILE_DIM
+            for i_chunk_ in range((n_dofs + TILE_DIM - 1) // TILE_DIM):
+                j_d_ = i_chunk_ * TILE_DIM + tid
+                if j_d_ < n_dofs:
+                    j_d = func_list_item(constraint_state.island.dofs_idx, j_d_, i_d_start, i_d_range_start, i_b)
+                    constraint_state.Mgrad[j_d, i_b] = (
+                        constraint_state.Mgrad[j_d, i_b] * constraint_state.nt_jacobi[j_d, i_b]
+                    )
             qd.simt.block.sync()
 
 
@@ -3282,8 +3270,8 @@ def func_hessian_assemble_block_per_island(
     Every lane owns entries of the block's lower triangle at the island's global dof rows and columns, the dofs and rows
     indexed directly in a single-island scene (whose lists are the identity), by offset where the island's list holds
     consecutive dofs (see dof_range_start in IslandState) and read from the list otherwise. The mass block is written
-    first, then active rows are compacted in row order within each tile. Each staged Jacobian row is scaled by
-    the square root of its weight. An island wider than the cap stages a pair of dof blocks in the two halves of sh_jac.
+    first, then active rows are compacted in row order within each tile. Each staged Jacobian row is scaled by the
+    square root of its weight.
 
     Under Jacobi equilibration the block is scaled to unit diagonal afterwards, see nt_jacobi in constraint/data.py.
     """
@@ -3305,9 +3293,6 @@ def func_hessian_assemble_block_per_island(
                 i_d = func_list_item(constraint_state.island.dofs_idx, i_d_, i_d_start, i_d_range_start, i_b)
                 j_d = func_list_item(constraint_state.island.dofs_idx, j_d_, i_d_start, i_d_range_start, i_b)
             constraint_state.nt_H[i_b, i_d, j_d] = rigid_info.mass_mat[i_d, j_d, i_b]
-    is_staged = True
-    if qd.static(rigid_config.has_island_above_tile_cap):
-        is_staged = n_dofs <= qd.static(rigid_config.island_tile_cap_last)
     for i_chunk_ in range((n_rows + row_tile - 1) // row_tile):
         i_row_chunk_start = i_chunk_ * row_tile
         n_rows_chunk = qd.min(row_tile, n_rows - i_row_chunk_start)
@@ -3329,103 +3314,30 @@ def func_hessian_assemble_block_per_island(
         qd.simt.block.sync()
         n_rows_staged = sh_scan[0]
         if n_rows_staged > 0:
-            if is_staged:
-                for j_chunk_ in range((n_rows_staged * n_dofs + block_dim - 1) // block_dim):
-                    i_flat = j_chunk_ * block_dim + tid
-                    if i_flat < n_rows_staged * n_dofs:
-                        i_row_ = i_flat // n_dofs
-                        i_d_ = i_flat % n_dofs
-                        i_row = sh_rows[i_row_]
-                        i_d = i_d_
-                        if qd.static(not rigid_config.is_single_island):
-                            i_d = func_list_item(
-                                constraint_state.island.dofs_idx, i_d_, i_d_start, i_d_range_start, i_b
-                            )
-                        weight = sh_weights[i_row_]
-                        sh_jac[i_row_, i_d_] = constraint_state.jac[i_row, i_d, i_b] * weight
-                qd.simt.block.sync()
-                for j_chunk_ in range((n_entries + block_dim - 1) // block_dim):
-                    i_flat = j_chunk_ * block_dim + tid
-                    if i_flat < n_entries:
-                        i_d_, j_d_ = func_linear_to_lower_tri(i_flat)
-                        contrib = gs.qd_float(0.0)
-                        for i_row_ in range(n_rows_staged):
-                            contrib = contrib + sh_jac[i_row_, i_d_] * sh_jac[i_row_, j_d_]
-                        i_d, j_d = i_d_, j_d_
-                        if qd.static(not rigid_config.is_single_island):
-                            i_d = func_list_item(
-                                constraint_state.island.dofs_idx, i_d_, i_d_start, i_d_range_start, i_b
-                            )
-                            j_d = func_list_item(
-                                constraint_state.island.dofs_idx, j_d_, i_d_start, i_d_range_start, i_b
-                            )
-                        constraint_state.nt_H[i_b, i_d, j_d] += contrib
-            else:
-                # Above the cap the rows are staged by dof blocks of the cap width, a pair of blocks (i_blk, j_blk <=
-                # i_blk) filling the two halves of sh_jac, and the lanes accumulate the entries of that pair's block of
-                # the lower triangle, so a Jacobian entry is read from global memory once per block pair per row tile.
-                CAP = qd.static(rigid_config.island_tile_cap_last)
-                n_blocks = (n_dofs + CAP - 1) // CAP
-                for i_blk in range(n_blocks):
-                    i_blk_lo = i_blk * CAP
-                    n_dofs_i_blk = qd.min(CAP, n_dofs - i_blk_lo)
-                    for j_blk in range(i_blk + 1):
-                        j_blk_lo = j_blk * CAP
-                        n_dofs_j_blk = qd.min(CAP, n_dofs - j_blk_lo)
-                        qd.simt.block.sync()
-                        for j_chunk_ in range(
-                            (n_rows_staged * (n_dofs_i_blk + n_dofs_j_blk) + block_dim - 1) // block_dim
-                        ):
-                            i_flat = j_chunk_ * block_dim + tid
-                            if i_flat < n_rows_staged * (n_dofs_i_blk + n_dofs_j_blk):
-                                i_row_ = i_flat // (n_dofs_i_blk + n_dofs_j_blk)
-                                i_d_pair_ = i_flat - i_row_ * (n_dofs_i_blk + n_dofs_j_blk)
-                                i_d_ = i_blk_lo + i_d_pair_
-                                i_sh_jac_col = i_d_pair_
-                                if i_d_pair_ >= n_dofs_i_blk:
-                                    i_d_ = j_blk_lo + i_d_pair_ - n_dofs_i_blk
-                                    i_sh_jac_col = CAP + i_d_pair_ - n_dofs_i_blk
-                                i_row = sh_rows[i_row_]
-                                i_d = i_d_
-                                if qd.static(not rigid_config.is_single_island):
-                                    i_d = func_list_item(
-                                        constraint_state.island.dofs_idx, i_d_, i_d_start, i_d_range_start, i_b
-                                    )
-                                weight = sh_weights[i_row_]
-                                sh_jac[i_row_, i_sh_jac_col] = constraint_state.jac[i_row, i_d, i_b] * weight
-                        qd.simt.block.sync()
-                        # The lower triangle of the diagonal pair, the whole rectangle of an off-diagonal one.
-                        n_entries_pair = n_dofs_i_blk * n_dofs_j_blk
-                        if i_blk == j_blk:
-                            n_entries_pair = n_dofs_i_blk * (n_dofs_i_blk + 1) // 2
-                        for j_chunk_ in range((n_entries_pair + block_dim - 1) // block_dim):
-                            i_flat = j_chunk_ * block_dim + tid
-                            if i_flat < n_entries_pair:
-                                i_d_blk_ = i_flat // n_dofs_j_blk
-                                j_d_blk_ = i_flat - i_d_blk_ * n_dofs_j_blk
-                                if i_blk == j_blk:
-                                    i_d_blk_, j_d_blk_ = func_linear_to_lower_tri(i_flat)
-                                contrib = gs.qd_float(0.0)
-                                for i_row_ in range(n_rows_staged):
-                                    contrib = contrib + sh_jac[i_row_, i_d_blk_] * sh_jac[i_row_, CAP + j_d_blk_]
-                                i_d, j_d = i_blk_lo + i_d_blk_, j_blk_lo + j_d_blk_
-                                if qd.static(not rigid_config.is_single_island):
-                                    i_d = func_list_item(
-                                        constraint_state.island.dofs_idx,
-                                        i_blk_lo + i_d_blk_,
-                                        i_d_start,
-                                        i_d_range_start,
-                                        i_b,
-                                    )
-                                    j_d = func_list_item(
-                                        constraint_state.island.dofs_idx,
-                                        j_blk_lo + j_d_blk_,
-                                        i_d_start,
-                                        i_d_range_start,
-                                        i_b,
-                                    )
-                                # Atomic add of a single lane per entry, see func_hessian_patch_block_per_island
-                                constraint_state.nt_H[i_b, i_d, j_d] += contrib
+            for j_chunk_ in range((n_rows_staged * n_dofs + block_dim - 1) // block_dim):
+                i_flat = j_chunk_ * block_dim + tid
+                if i_flat < n_rows_staged * n_dofs:
+                    i_row_ = i_flat // n_dofs
+                    i_d_ = i_flat % n_dofs
+                    i_row = sh_rows[i_row_]
+                    i_d = i_d_
+                    if qd.static(not rigid_config.is_single_island):
+                        i_d = func_list_item(constraint_state.island.dofs_idx, i_d_, i_d_start, i_d_range_start, i_b)
+                    weight = sh_weights[i_row_]
+                    sh_jac[i_row_, i_d_] = constraint_state.jac[i_row, i_d, i_b] * weight
+            qd.simt.block.sync()
+            for j_chunk_ in range((n_entries + block_dim - 1) // block_dim):
+                i_flat = j_chunk_ * block_dim + tid
+                if i_flat < n_entries:
+                    i_d_, j_d_ = func_linear_to_lower_tri(i_flat)
+                    contrib = gs.qd_float(0.0)
+                    for i_row_ in range(n_rows_staged):
+                        contrib = contrib + sh_jac[i_row_, i_d_] * sh_jac[i_row_, j_d_]
+                    i_d, j_d = i_d_, j_d_
+                    if qd.static(not rigid_config.is_single_island):
+                        i_d = func_list_item(constraint_state.island.dofs_idx, i_d_, i_d_start, i_d_range_start, i_b)
+                        j_d = func_list_item(constraint_state.island.dofs_idx, j_d_, i_d_start, i_d_range_start, i_b)
+                    constraint_state.nt_H[i_b, i_d, j_d] += contrib
     if qd.static(rigid_config.enable_jacobi_equilibration):
         qd.simt.block.sync()
         for i_chunk_ in range((n_dofs + block_dim - 1) // block_dim):
@@ -3562,7 +3474,7 @@ def func_island_hessian_assemble_all(
     Under patch the blocks are maintained instead: each one is patched with the rows of the island whose active state
     flipped since the previous iteration (func_hessian_patch_block_per_island), a patch costing one pass per flipped row
     where the assembly costs one per row. An island above the last tile cap factors in place (see
-    func_assemble_factor_solve_tiled_per_island), so its block is assembled anew.
+    func_factor_solve_above_cap_per_island), so its block is assembled anew.
     """
     N_CLASSES = qd.static(len(island_tile_caps(rigid_config.island_tile_cap_first, rigid_config.island_tile_cap_last)))
     LAST_CAP = qd.static(rigid_config.island_tile_cap_last)
@@ -3570,100 +3482,185 @@ def func_island_hessian_assemble_all(
     ROW_TILE = qd.static(32)
     # A single-island scene launches one block per env, for its island 0 (see func_island_tiled_factor_solve_all). The
     # tensor is picked at compile time, a kernel-scope variable assigned twice costing a serial launch.
-    n_slots = (
-        constraint_state.n_rows
-        if qd.static(rigid_config.is_single_island)
-        else constraint_state.island.factor_worklist_env_idx
-    ).shape[0]
-    qd.loop_config(name="island_hessian_assemble", block_dim=BLOCK_DIM)
-    for i_work, tid in qd.ndrange(n_slots, BLOCK_DIM):
-        sh_scan = qd.simt.block.SharedArray((BLOCK_DIM // 32,), gs.qd_int)
-        sh_rows = qd.simt.block.SharedArray((ROW_TILE,), gs.qd_int)
-        sh_weights = qd.simt.block.SharedArray((ROW_TILE,), gs.qd_float)
-        # An island above the last cap stages its rows by block pairs (see func_hessian_assemble_block_per_island)
-        sh_jac = qd.simt.block.SharedArray(
-            (ROW_TILE, qd.static(2 * LAST_CAP if rigid_config.has_island_above_tile_cap else LAST_CAP)), gs.qd_float
-        )
-        i_b = i_work
-        i_island = 0
-        is_listed = True
-        if qd.static(not rigid_config.is_single_island):
-            max_islands_per_class = n_slots // N_CLASSES
-            i_class = i_work // max_islands_per_class
-            is_listed = (
-                i_work - i_class * max_islands_per_class < constraint_state.island.factor_worklist_n_islands[i_class]
-            )
+    if qd.static(not (rigid_config.is_single_island and rigid_config.has_island_above_tile_cap)):
+        n_slots = (
+            constraint_state.n_rows
+            if qd.static(rigid_config.is_single_island)
+            else constraint_state.island.factor_worklist_env_idx
+        ).shape[0]
+        qd.loop_config(name="island_hessian_assemble", block_dim=BLOCK_DIM)
+        for i_work, tid in qd.ndrange(n_slots, BLOCK_DIM):
+            if i_work == 0 and tid == 0:
+                constraint_state.has_indefinite_island[None] = 0
+            sh_scan = qd.simt.block.SharedArray((BLOCK_DIM // 32,), gs.qd_int)
+            sh_rows = qd.simt.block.SharedArray((ROW_TILE,), gs.qd_int)
+            sh_weights = qd.simt.block.SharedArray((ROW_TILE,), gs.qd_float)
+            sh_jac = qd.simt.block.SharedArray((ROW_TILE, LAST_CAP), gs.qd_float)
+            i_b = i_work
+            i_island = 0
+            is_listed = True
+            if qd.static(not rigid_config.is_single_island):
+                max_islands_per_class = n_slots // N_CLASSES
+                i_class = i_work // max_islands_per_class
+                is_listed = (
+                    i_work - i_class * max_islands_per_class
+                    < constraint_state.island.factor_worklist_n_islands[i_class]
+                )
+                if is_listed:
+                    i_b = constraint_state.island.factor_worklist_env_idx[i_work]
+                    i_island = constraint_state.island.factor_worklist_island_idx[i_work]
             if is_listed:
-                i_b = constraint_state.island.factor_worklist_env_idx[i_work]
-                i_island = constraint_state.island.factor_worklist_island_idx[i_work]
-        if is_listed:
-            if constraint_state.n_rows[i_b] > 0 and constraint_state.is_improved[i_b]:
-                if constraint_state.island.is_improved[i_island, i_b]:
-                    if qd.static(patch and rigid_config.has_island_above_tile_cap):
-                        n_dofs = constraint_state.island.dof_slices.n_items[i_island, i_b]
-                        if n_dofs <= LAST_CAP:
-                            func_hessian_patch_block_per_island(
-                                i_b,
-                                i_island,
-                                tid,
-                                sh_jac,
-                                sh_rows,
-                                sh_weights,
-                                sh_scan,
-                                constraint_state,
-                                rigid_config,
-                                BLOCK_DIM,
-                                ROW_TILE,
-                            )
-                        else:
-                            func_hessian_assemble_block_per_island(
-                                i_b,
-                                i_island,
-                                tid,
-                                sh_jac,
-                                sh_rows,
-                                sh_weights,
-                                sh_scan,
-                                constraint_state,
-                                rigid_info,
-                                rigid_config,
-                                BLOCK_DIM,
-                                ROW_TILE,
-                            )
-                    elif qd.static(patch):
-                        func_hessian_patch_block_per_island(
-                            i_b,
-                            i_island,
-                            tid,
-                            sh_jac,
-                            sh_rows,
-                            sh_weights,
-                            sh_scan,
-                            constraint_state,
-                            rigid_config,
-                            BLOCK_DIM,
-                            ROW_TILE,
-                        )
-                    else:
-                        func_hessian_assemble_block_per_island(
-                            i_b,
-                            i_island,
-                            tid,
-                            sh_jac,
-                            sh_rows,
-                            sh_weights,
-                            sh_scan,
-                            constraint_state,
-                            rigid_info,
-                            rigid_config,
-                            BLOCK_DIM,
-                            ROW_TILE,
-                        )
+                if constraint_state.n_rows[i_b] > 0 and constraint_state.is_improved[i_b]:
+                    if constraint_state.island.is_improved[i_island, i_b]:
+                        is_within_cap = True
+                        if qd.static(rigid_config.has_island_above_tile_cap):
+                            is_within_cap = constraint_state.island.dof_slices.n_items[i_island, i_b] <= LAST_CAP
+                        if is_within_cap:
+                            if qd.static(patch):
+                                func_hessian_patch_block_per_island(
+                                    i_b,
+                                    i_island,
+                                    tid,
+                                    sh_jac,
+                                    sh_rows,
+                                    sh_weights,
+                                    sh_scan,
+                                    constraint_state,
+                                    rigid_config,
+                                    BLOCK_DIM,
+                                    ROW_TILE,
+                                )
+                            else:
+                                func_hessian_assemble_block_per_island(
+                                    i_b,
+                                    i_island,
+                                    tid,
+                                    sh_jac,
+                                    sh_rows,
+                                    sh_weights,
+                                    sh_scan,
+                                    constraint_state,
+                                    rigid_info,
+                                    rigid_config,
+                                    BLOCK_DIM,
+                                    ROW_TILE,
+                                )
+
+    # Islands above LAST_CAP factor in place and are sparse in row supports (jac_n_dofs << n_dofs). Each thread owns
+    # one row i_d of nt_H and walks its island's active rows in ascending order: coalesced jac reads, zero atomics, and
+    # deterministic accumulation independent of GPU thread scheduling.
+    if qd.static(rigid_config.has_island_above_tile_cap):
+        B = constraint_state.n_rows.shape[0]
+        n_dofs_total = constraint_state.nt_H.shape[1]
+
+        qd.loop_config(name="island_hessian_above_cap_assemble")
+        for i_d, i_b in qd.ndrange(
+            n_dofs_total,
+            B,
+            axes=qd.static((1, 0) if rigid_config.enable_cooperative_constraint_kernels else None),
+        ):
+            if qd.static(rigid_config.is_single_island):
+                if i_d == 0 and i_b == 0:
+                    constraint_state.has_indefinite_island[None] = 0
+            has_last_class = True
+            if qd.static(not rigid_config.is_single_island):
+                has_last_class = constraint_state.island.factor_worklist_n_islands[N_CLASSES - 1] > 0
+            if has_last_class and constraint_state.n_rows[i_b] > 0 and constraint_state.is_improved[i_b]:
+                i_island = 0
+                if qd.static(not rigid_config.is_single_island):
+                    i_island = constraint_state.island.dofs_island_idx[i_d, i_b]
+                if i_island >= 0 and constraint_state.island.is_improved[i_island, i_b]:
+                    n_dofs_island = n_dofs_total
+                    if qd.static(not rigid_config.is_single_island):
+                        n_dofs_island = constraint_state.island.dof_slices.n_items[i_island, i_b]
+                    if n_dofs_island > LAST_CAP:
+                        i_d_slot = i_d
+                        i_d_start = 0
+                        i_d_range_start = 0
+                        i_row_start = 0
+                        n_rows_island = constraint_state.n_rows[i_b]
+                        if qd.static(not rigid_config.is_single_island):
+                            i_d_slot = constraint_state.island.dofs_slot_idx[i_d, i_b]
+                            i_d_start = constraint_state.island.dof_slices.start[i_island, i_b]
+                            i_d_range_start = constraint_state.island.dof_range_start[i_island, i_b]
+                            i_row_start = constraint_state.island.row_slices.start[i_island, i_b]
+                            n_rows_island = constraint_state.island.row_slices.n_items[i_island, i_b]
+                        for j_d_ in range(i_d_slot + 1):
+                            j_d = j_d_
+                            if qd.static(not rigid_config.is_single_island):
+                                j_d = func_list_item(
+                                    constraint_state.island.dofs_idx, j_d_, i_d_start, i_d_range_start, i_b
+                                )
+                            constraint_state.nt_H[i_b, i_d, j_d] = rigid_info.mass_mat[i_d, j_d, i_b]
+                        for i_row_ in range(n_rows_island):
+                            i_row = i_row_start + i_row_
+                            if qd.static(not rigid_config.is_single_island):
+                                i_row = constraint_state.island.rows_idx[i_row_start + i_row_, i_b]
+                            if constraint_state.is_active[i_row, i_b]:
+                                j_i = constraint_state.jac[i_row, i_d, i_b]
+                                if j_i != 0.0:
+                                    w = j_i * constraint_state.efc_D[i_row, i_b]
+                                    n_dofs_row = constraint_state.jac_n_dofs[i_row, i_b]
+                                    for k_d_ in range(n_dofs_row):
+                                        j_d = constraint_state.jac_dofs_idx[i_row, k_d_, i_b]
+                                        j_slot = j_d
+                                        if qd.static(not rigid_config.is_single_island):
+                                            j_slot = constraint_state.island.dofs_slot_idx[j_d, i_b]
+                                        if j_slot <= i_d_slot:
+                                            constraint_state.nt_H[i_b, i_d, j_d] = (
+                                                constraint_state.nt_H[i_b, i_d, j_d]
+                                                + w * constraint_state.jac[i_row, j_d, i_b]
+                                            )
+                        if qd.static(rigid_config.enable_jacobi_equilibration):
+                            hess_diag = constraint_state.nt_H[i_b, i_d, i_d]
+                            scale = gs.qd_float(1.0)
+                            if hess_diag > 0.0:
+                                scale = 1.0 / qd.sqrt(hess_diag)
+                            constraint_state.nt_jacobi[i_d, i_b] = scale
+
+        if qd.static(rigid_config.enable_jacobi_equilibration):
+            qd.loop_config(name="island_hessian_above_cap_jacobi_scale")
+            for i_d, i_b in qd.ndrange(n_dofs_total, B, axes=qd.static(eoa(constraint_state.nt_jacobi))):
+                has_last_class = True
+                if qd.static(not rigid_config.is_single_island):
+                    has_last_class = constraint_state.island.factor_worklist_n_islands[N_CLASSES - 1] > 0
+                if has_last_class and constraint_state.n_rows[i_b] > 0 and constraint_state.is_improved[i_b]:
+                    i_island = 0
+                    if qd.static(not rigid_config.is_single_island):
+                        i_island = constraint_state.island.dofs_island_idx[i_d, i_b]
+                    if i_island >= 0 and constraint_state.island.is_improved[i_island, i_b]:
+                        n_dofs_island = n_dofs_total
+                        if qd.static(not rigid_config.is_single_island):
+                            n_dofs_island = constraint_state.island.dof_slices.n_items[i_island, i_b]
+                        if n_dofs_island > LAST_CAP:
+                            scale_i = constraint_state.nt_jacobi[i_d, i_b]
+                            i_d_slot = i_d
+                            i_d_start = 0
+                            i_d_range_start = 0
+                            if qd.static(not rigid_config.is_single_island):
+                                i_d_slot = constraint_state.island.dofs_slot_idx[i_d, i_b]
+                                i_d_start = constraint_state.island.dof_slices.start[i_island, i_b]
+                                i_d_range_start = constraint_state.island.dof_range_start[i_island, i_b]
+                            for j_d_ in range(i_d_slot + 1):
+                                j_d = j_d_
+                                if qd.static(not rigid_config.is_single_island):
+                                    j_d = func_list_item(
+                                        constraint_state.island.dofs_idx, j_d_, i_d_start, i_d_range_start, i_b
+                                    )
+                                constraint_state.nt_H[i_b, i_d, j_d] = (
+                                    constraint_state.nt_H[i_b, i_d, j_d]
+                                    * scale_i
+                                    * constraint_state.nt_jacobi[j_d, i_b]
+                                )
 
 
 @qd.func
 def func_island_tiled_factor_solve_all(
-    constraint_state: ConstraintState, rigid_info: RigidInfo, rigid_config: qd.template(), write_L: bool
+    constraint_state: ConstraintState,
+    rigid_info: RigidInfo,
+    rigid_config: qd.template(),
+    write_L: bool,
+    skip_above_cap: qd.template() = False,
 ):
     """Barrier-free per-island factor + solve over the compact (env, island) work-list, one launch per island size
     class (see island_tile_caps).
@@ -3692,9 +3689,11 @@ def func_island_tiled_factor_solve_all(
         else constraint_state.island.factor_worklist_env_idx
     ).shape[0] // qd.static(1 if rigid_config.is_single_island else N_CLASSES)
     for i_class in qd.static(range(N_CLASSES)):
-        if qd.static(not rigid_config.is_single_island or i_class == N_CLASSES - 1):
+        if qd.static(
+            (not rigid_config.is_single_island or i_class == N_CLASSES - 1)
+            and not (rigid_config.is_single_island and rigid_config.has_island_above_tile_cap)
+        ):
             MAX_DOFS = qd.static(TILE_CAPS[i_class])
-            is_last_class = qd.static(i_class == N_CLASSES - 1)
             TILE_DIM = qd.static(cholesky_tile_size_for(MAX_DOFS))
             qd.loop_config(name="island_tiled_factor_solve", block_dim=TILE_DIM)
             for i_work_, tid in qd.ndrange(max_islands_per_class, TILE_DIM):
@@ -3713,20 +3712,86 @@ def func_island_tiled_factor_solve_all(
                         # An island converged in the iterations keeps its factor and solve; a hibernated one is off the
                         # lists (see func_append_factor_worklist_per_island)
                         if constraint_state.island.is_improved[i_island, i_b]:
-                            func_assemble_factor_solve_tiled_per_island(
+                            is_within_cap = True
+                            if qd.static(
+                                i_class == N_CLASSES - 1
+                                and rigid_config.has_island_above_tile_cap
+                                and not rigid_config.is_single_island
+                            ):
+                                is_within_cap = constraint_state.island.dof_slices.n_items[i_island, i_b] <= MAX_DOFS
+                            if is_within_cap:
+                                func_assemble_factor_solve_tiled_per_island(
+                                    i_b,
+                                    i_island,
+                                    tid,
+                                    sh_L,
+                                    constraint_state,
+                                    rigid_info,
+                                    rigid_config,
+                                    qd.simt.Tile32x32 if qd.static(TILE_DIM == 32) else qd.simt.Tile16x16,
+                                    TILE_DIM,
+                                    MAX_DOFS,
+                                    write_L,
+                                )
+
+    # Islands exceeding island_tile_cap_last factor in nt_H global in their own zero-shared-memory launch so they avoid
+    # reserving the last class's sh_L buffer and maintain high SM occupancy.
+    if qd.static(not skip_above_cap and rigid_config.has_island_above_tile_cap):
+        LAST_CAP = qd.static(TILE_CAPS[N_CLASSES - 1])
+        TILE_DIM = qd.static(cholesky_tile_size_for(LAST_CAP))
+        qd.loop_config(name="island_above_cap_factor_solve", block_dim=TILE_DIM)
+        for i_work_, tid in qd.ndrange(max_islands_per_class, TILE_DIM):
+            is_listed = True
+            if qd.static(not rigid_config.is_single_island):
+                is_listed = i_work_ < constraint_state.island.factor_worklist_n_islands[N_CLASSES - 1]
+            if is_listed:
+                i_b = i_work_
+                i_island = 0
+                if qd.static(not rigid_config.is_single_island):
+                    i_work = (N_CLASSES - 1) * max_islands_per_class + i_work_
+                    i_b = constraint_state.island.factor_worklist_env_idx[i_work]
+                    i_island = constraint_state.island.factor_worklist_island_idx[i_work]
+                if constraint_state.n_rows[i_b] > 0 and constraint_state.is_improved[i_b]:
+                    if constraint_state.island.is_improved[i_island, i_b]:
+                        is_above_cap = True
+                        if qd.static(not rigid_config.is_single_island):
+                            is_above_cap = constraint_state.island.dof_slices.n_items[i_island, i_b] > LAST_CAP
+                        if is_above_cap:
+                            func_factor_solve_above_cap_per_island(
                                 i_b,
                                 i_island,
                                 tid,
-                                sh_L,
                                 constraint_state,
                                 rigid_info,
                                 rigid_config,
                                 qd.simt.Tile32x32 if qd.static(TILE_DIM == 32) else qd.simt.Tile16x16,
                                 TILE_DIM,
-                                MAX_DOFS,
-                                is_last_class,
-                                write_L,
                             )
+
+    # Cold fallback for islands whose unshifted tiled Cholesky hit pivot breakdown. Keeping the shifted retry in its
+    # own launch isolates its register footprint from the hot tiled Cholesky kernels above.
+    B = constraint_state.n_rows.shape[0]
+    qd.loop_config(name="island_tiled_factor_solve_retry")
+    for i_b in range(B):
+        if constraint_state.has_indefinite_island[None] != 0:
+            if constraint_state.n_rows[i_b] > 0 and constraint_state.is_improved[i_b]:
+                n_islands = 1
+                if qd.static(not rigid_config.is_single_island):
+                    n_islands = constraint_state.island.n_islands[i_b]
+                for i_island in range(n_islands):
+                    if (
+                        constraint_state.island.is_improved[i_island, i_b]
+                        and constraint_state.island.is_factor_shifted[i_island, i_b]
+                    ):
+                        func_hessian_and_cholesky_factor_direct_per_island(
+                            i_b, i_island, constraint_state, rigid_info, rigid_config, start_shifted=True
+                        )
+                        func_cholesky_solve_per_island(
+                            i_b, i_island, constraint_state.grad, constraint_state.Mgrad, constraint_state, rigid_config
+                        )
+                        if not write_L:
+                            func_hessian_direct_per_island(i_b, i_island, constraint_state, rigid_info, rigid_config)
+                            constraint_state.island.is_factor_shifted[i_island, i_b] = False
 
 
 @qd.func
@@ -3811,16 +3876,19 @@ def func_hessian_and_cholesky_factor_direct_per_island(
     rigid_config: qd.template(),
     reuse_cone_free: qd.template() = False,
     is_hessian_assembled: qd.template() = False,
+    start_shifted: qd.template() = False,
 ):
     """Assemble and factor one island's Hessian block, retrying with a growing relative diagonal shift on pivot
     cancellation (see func_assemble_factor_solve_tiled_per_island)."""
     EPS = rigid_info.EPS[None]
-    MAX_RETRIES = qd.static(12)
+    MAX_RETRIES = qd.static(11 if start_shifted else 12)
     n_dofs = constraint_state.island.dof_slices.n_items[i_island, i_b]
     if qd.static(rigid_config.is_single_island):
         n_dofs = constraint_state.nt_H.shape[1]
 
     diag_shift = gs.qd_float(0.0)
+    if qd.static(start_shifted):
+        diag_shift = func_next_cholesky_shift(diag_shift, n_dofs, EPS)
     for i_retry in range(MAX_RETRIES):
         is_assemble_needed = True
         if qd.static(is_hessian_assembled):
@@ -5692,14 +5760,15 @@ def func_initialize_Ma(Ma: qd.Tensor, qacc: qd.Tensor, rigid_info: RigidInfo, ri
 # ======================================================= Core ========================================================
 
 
-@qd.kernel(fastcache=True)
-def kernel_solve_init(
+@qd.func
+def func_solve_init_pre(
     dyn_state: DynState,
     constraint_state: ConstraintState,
     rigid_info: RigidInfo,
     rigid_config: qd.template(),
     keep_qacc: qd.template(),
     write_L: bool,
+    skip_above_cap: qd.template() = False,
 ):
     # keep_qacc starts the solve from qacc as it stands, the solution a replay restores (see solve_body_replay).
     # write_L is the one thing the two solve arms ask differently of this init, at runtime so that the kernel compiles
@@ -5818,8 +5887,9 @@ def kernel_solve_init(
         func_wrap_cone_hessian(constraint_state, rigid_config, is_removal=False, is_enabled=True)
         if qd.static(not rigid_config.has_scalar_seed_factor):
             func_update_gradient_no_solve(dyn_state, constraint_state, rigid_config)
-            func_island_tiled_factor_solve_all(constraint_state, rigid_info, rigid_config, write_L)
-            func_wrap_cone_hessian(constraint_state, rigid_config, is_removal=True, is_enabled=not write_L)
+            func_island_tiled_factor_solve_all(
+                constraint_state, rigid_info, rigid_config, write_L, skip_above_cap=skip_above_cap
+            )
     else:
         # Where the solve is seeded one env per thread (see has_per_env_solve_seed in rigid/data.py), the factor, the
         # gradient and the convergence certificate are left to the per-env seed at the end of this kernel.
@@ -5835,6 +5905,24 @@ def kernel_solve_init(
         if qd.static(not rigid_config.has_per_env_solve_seed):
             # Initial gradient (Mgrad = H^-1 grad for Newton, grad for CG), the decomposed arm's first search direction
             func_update_gradient(dyn_state, constraint_state, rigid_info, rigid_config)
+
+
+@qd.func
+def func_solve_init_post(
+    dyn_state: DynState,
+    constraint_state: ConstraintState,
+    rigid_info: RigidInfo,
+    rigid_config: qd.template(),
+    write_L: bool,
+):
+    B = dyn_state.dofs.acc_smooth.shape[1]
+    n_dofs = dyn_state.dofs.acc_smooth.shape[0]
+    if qd.static(
+        rigid_config.solver_type == gs.constraint_solver.Newton
+        and rigid_config.enable_tiled_island_seed
+        and not rigid_config.has_scalar_seed_factor
+    ):
+        func_wrap_cone_hessian(constraint_state, rigid_config, is_removal=True, is_enabled=not write_L)
 
     qd.loop_config(name="assign_search", serialize=rigid_config.para_level < gs.PARA_LEVEL.PARTIAL)
     for i_d, i_b in qd.ndrange(n_dofs, B, axes=qd.static((1, 0) if rigid_config.enable_constraint_env_first else None)):
@@ -5907,6 +5995,19 @@ def kernel_solve_init(
                 is_improved_any = True
         if not is_improved_any:
             constraint_state.is_improved[i_b] = False
+
+
+@qd.kernel(fastcache=True)
+def kernel_solve_init(
+    dyn_state: DynState,
+    constraint_state: ConstraintState,
+    rigid_info: RigidInfo,
+    rigid_config: qd.template(),
+    keep_qacc: qd.template(),
+    write_L: bool,
+):
+    func_solve_init_pre(dyn_state, constraint_state, rigid_info, rigid_config, keep_qacc, write_L)
+    func_solve_init_post(dyn_state, constraint_state, rigid_info, rigid_config, write_L)
 
 
 @qd.func

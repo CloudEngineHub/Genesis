@@ -54,6 +54,7 @@ from genesis.utils.misc import (
     assign_indexed_tensor,
     broadcast_tensor,
     get_gpu_core_count,
+    get_gpu_cores_per_unit,
     get_gpu_shared_tile_sizes,
     get_last_occurrence,
     indices_to_mask,
@@ -815,6 +816,19 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                     enable_tiled_cholesky_mass_matrix and is_mass_matrix_in_shared and not self._requires_grad
                 )
 
+                n_gpu_units = max(get_gpu_core_count() // get_gpu_cores_per_unit(), 1)
+                # Route above-cap Newton solves to the wave-batched multi-block path when envs alone undersaturate the
+                # GPU or total dofs exceed 4x the tile cap (where zero-tile skipping and coalesced TRSV beat the dense
+                # single-warp path).
+                has_above_cap_newton = (
+                    self.n_dofs > island_tile_cap_last
+                    and enable_cooperative_constraint_kernels
+                    and not self._requires_grad
+                    and self._options.constraint_solver == gs.constraint_solver.Newton
+                )
+                enable_multiblock_island_factor = has_above_cap_newton and (
+                    self.n_envs_ <= n_gpu_units or self.n_dofs > 4 * island_tile_cap_last
+                )
                 rigid_config.update(
                     enable_tiled_cholesky_mass_matrix=enable_tiled_cholesky_mass_matrix,
                     is_mass_matrix_in_shared=is_mass_matrix_in_shared,
@@ -825,17 +839,17 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                     island_tile_cap_first=island_tile_cap_first,
                     island_tile_cap_last=island_tile_cap_last,
                     # An island holds at most every dof of the scene, so below this bound the factor paths above the
-                    # last cap (see func_assemble_factor_solve_tiled_per_island) are dead code and stay uncompiled.
+                    # last cap (see func_factor_solve_above_cap_per_island) are dead code and stay uncompiled.
                     has_island_above_tile_cap=self.n_dofs > island_tile_cap_last,
+                    enable_multiblock_island_factor=enable_multiblock_island_factor,
                 )
 
-                # One thread block assembles and factors an island above the last cap for the Newton solver (see
-                # func_assemble_factor_solve_tiled_per_island), at a cost growing with the cube of its dof count
-                # whatever the environment count, where the skyline factor of the CPU backend exploits the sparsity of
-                # the contact graph.
+                # Without the multi-block above-cap path, one thread block assembles and factors an island above the
+                # last cap for the Newton solver, at a cost growing with the cube of its dof count.
                 if (
                     self._options.constraint_solver == gs.constraint_solver.Newton
                     and self.n_dofs > 4 * island_tile_cap_last
+                    and not enable_multiblock_island_factor
                 ):
                     gs.logger.warning(
                         f"The scene holds {self.n_dofs} dofs. A contact island wider than {4 * island_tile_cap_last} "
@@ -843,12 +857,16 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                         "entities can pile up into one island, use the CPU backend or the CG constraint solver."
                     )
 
-                # Manually pin the solve arm only where the winner is determinable in advance AND confirmed across
-                # CUDA + Metal; genuinely backend-dependent cases fall through to the per-step autotuner.
+                # Pin the solve arm wherever the static scene description settles the winner. Genuinely scene- and
+                # backend-dependent cases fall through to the per-step autotuner.
                 if not enable_cooperative_constraint_kernels:
                     # No cooperative layout (n_envs > 8192 already saturates the GPU, or n_dofs < 16): the decomposed
                     # arm has nothing to exploit, so the scalar one-thread-per-env monolith is the clear winner.
                     rigid_config["prefer_decomposed_solver"] = 0
+                elif has_above_cap_newton:
+                    # The monolith arm updates L on one lane per env (O(n^2) per flipped row), which stalls once an
+                    # island exceeds the tile cap and can get locked in during free-fall warmup before contacts appear.
+                    rigid_config["prefer_decomposed_solver"] = 1
 
                 # The autotuner picks between two numerically distinct arms by timing them as the simulation runs, so
                 # which one runs at a given step follows the machine rather than the scene. Pinning the arm is what
