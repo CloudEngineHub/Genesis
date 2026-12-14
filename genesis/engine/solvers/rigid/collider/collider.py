@@ -22,9 +22,9 @@ import genesis.utils.geom as gu
 import genesis.utils.mesh as mu
 from genesis.engine.entities.rigid_entity.description import _balanced_variant_mapping
 from genesis.engine.entities.rigid_entity.rigid_entity import compute_forward_kinematics
-from genesis.engine.solvers.rigid.constraint.data import ConstraintState
 from genesis.engine.solvers.rigid.data import DynInfo, DynState, RigidInfo
-from genesis.engine.state_change import TrackedCache, scoped_kind
+from genesis.engine.state_change import TrackedCache, no_read_guard, scoped_kind, untracked_launches
+from genesis.grad.bridge import register_custom_backward
 from genesis.utils.data import ConfigItem, DataItem, DataKind, iter_data, opt_in
 from genesis.utils.misc import (
     assign_indexed_tensor,
@@ -44,10 +44,10 @@ from .contact import (
     func_clamp_prune_contacts,
     func_clamp_prune_contacts_coop,
     kernel_collider_clear,
-    kernel_collider_get_contact_forces_padded,
-    kernel_collider_get_contact_points_padded,
-    kernel_collider_get_contacts,
+    kernel_collider_get_contact_forces,
+    kernel_collider_get_contact_points,
     kernel_collider_reset,
+    kernel_get_links_net_contact_force,
     kernel_masked_collider_clear,
     kernel_masked_collider_reset,
     kernel_set_upstream_grad,
@@ -55,13 +55,12 @@ from .contact import (
 from .data import ColliderConfig, ColliderInfo, ColliderState, DiffContactInput, GJKInfo, GJKScratch, GJKState
 from .mpr import MPRInfo, MPRScratch, MPRState
 from .narrowphase import (
-    func_fill_diff_contact_input_plane,
     func_narrowphase_any_vs_terrain,
+    func_narrowphase_contact_0,
     func_narrowphase_convex_specializations,
     func_narrowphase_convex_vs_convex,
-    func_narrowphase_nonconvex_vs_nonterrain,
-    func_narrowphase_contact_0,
     func_narrowphase_multicontact,
+    func_narrowphase_nonconvex_vs_nonterrain,
     kernel_narrowphase_diff_convex_vs_convex,
 )
 from .support_field import SupportFieldInfo
@@ -75,7 +74,6 @@ _CONTACT_POINT_KEYS = ("link_a", "link_b", "geom_a", "geom_b", "penetration", "p
 
 class _ContactsCache(NamedTuple):
     keys: tuple[str, ...]
-    arrays: tuple[qd.Tensor, ...]
     cache: TrackedCache
 
 
@@ -105,11 +103,19 @@ class Collider:
         if self._is_split_narrowphase:
             gpu_cores = self.collider_config.n_gpu_cores
             n_contact0_threads = self._solver.n_envs_ * ((gpu_cores + self._solver.n_envs_ - 1) // self._solver.n_envs_)
-            opt_in(MPRScratch.contact_0, workers=n_contact0_threads)
-            opt_in(MPRScratch.multicontact, workers=max(gpu_cores, self._n_terrain_threads))
-            opt_in(GJKScratch.contact_0, workers=n_contact0_threads)
-            opt_in(GJKScratch.multicontact, workers=gpu_cores)
+            ccd = self.collider_config.ccd_algorithm
+            if ccd in (CCD_ALGORITHM_CODE.MPR, CCD_ALGORITHM_CODE.MJ_MPR):
+                opt_in(MPRScratch.contact_0, workers=n_contact0_threads)
+                opt_in(MPRScratch.multicontact, workers=max(2 * gpu_cores, self._n_terrain_threads))
+                if ccd == CCD_ALGORITHM_CODE.MPR:
+                    opt_in(GJKScratch.multicontact, workers=2 * gpu_cores)
+            else:
+                if self.collider_config.has_terrain:
+                    opt_in(MPRScratch.multicontact, workers=self._n_terrain_threads)
+                opt_in(GJKScratch.contact_0, workers=n_contact0_threads)
+                opt_in(GJKScratch.multicontact, workers=2 * gpu_cores)
         else:
+            opt_in(MPRScratch.main, workers=self._solver.n_envs_)
             if self.collider_config.has_terrain:
                 opt_in(MPRScratch.multicontact, workers=self._n_terrain_threads)
             opt_in(GJKScratch.main, workers=self._solver.n_envs_)
@@ -153,9 +159,23 @@ class Collider:
             contact_forces_keys = ("force",)
             contact_forces_arrays = (n_contacts, contact_sort_idx, contact_data.force)
         self._contacts_caches = (
-            _ContactsCache(_CONTACT_POINT_KEYS, contact_points_arrays, TrackedCache(*contact_points_arrays)),
-            _ContactsCache(contact_forces_keys, contact_forces_arrays, TrackedCache(*contact_forces_arrays)),
+            _ContactsCache(_CONTACT_POINT_KEYS, TrackedCache(*contact_points_arrays)),
+            _ContactsCache(contact_forces_keys, TrackedCache(*contact_forces_arrays)),
         )
+        # The net contact force of every link (see 'get_links_net_contact_force'), which follows the forces of the
+        # contacts and the links they pair
+        self._links_net_contact_force_cache = TrackedCache(
+            n_contacts, contact_sort_idx, contact_data.link_a_idx, contact_data.link_b_idx, contact_data.force
+        )
+
+    @property
+    def geom_pair_idx(self) -> np.ndarray:
+        """The index of the valid geom pair of every two geoms, -1 for the geoms that never collide, read-only.
+
+        The table is symmetric, so a pair finds its index in whichever order its geoms come. It is computed on the host
+        from the descriptions alone, so that it is known before anything is allocated on the device.
+        """
+        return self._geom_pair_idx
 
     @property
     def data(self) -> Iterator[DataItem | ConfigItem]:
@@ -241,8 +261,9 @@ class Collider:
         # one of 3 collinear points being the smallest case, so the pass is compiled in whenever some pair of links can
         # emit 3 contacts, and leaves every contact as it is otherwise. Nonconvex geoms and terrain emit many contacts
         # per pair through their vertex-based narrowphase. A convex pair emits several through multi-contact detection
-        # or a box specialization, unless it holds a sphere or an ellipsoid, which leaves it a single point. Outside
-        # performance mode the pass is always compiled in, being a no-op wherever it would be left out.
+        # or a box specialization, unless it holds a sphere or an ellipsoid, which leaves it a single point. A disabled
+        # prune leaves the pass out too. Outside performance mode the pass is always compiled in, being a no-op wherever
+        # it would be left out.
         self._geoms_link_idx = np.array([geom.link.idx for geom in self._solver.geoms], dtype=gs.np_int)
         self._geoms_type = np.array([geom.type for geom in self._solver.geoms])
         self._links_n_geoms = np.bincount(self._geoms_link_idx, minlength=self._solver.n_links_)
@@ -258,6 +279,9 @@ class Collider:
             _, _, links_pair_idx, _ = unique_rows(pairs_link_idx)
             links_pair_n_contacts = np.bincount(links_pair_idx, weights=np.where(is_multi_point_pair, 3, 1))
             has_prunable_contacts = bool(links_pair_n_contacts.max() >= 3)
+        has_prunable_contacts = has_prunable_contacts and (
+            gs.use_ndarray or self._solver._options.contact_pruning_tolerance is not None
+        )
 
         self.collider_config = ColliderConfig(
             n_gpu_cores=get_gpu_core_count(),
@@ -394,6 +418,12 @@ class Collider:
         self._init_verts_spatial_grid()
         self._init_terrain_state()
 
+        # The cooperative kernel, a warp or a block of warps per env (see func_clamp_prune_contacts_coop), beats the
+        # kernel of one thread per env only while the GPU keeps spare occupancy: past half the cores in envs, the launch
+        # oversubscribes the SMs and the other one wins. It runs whether the contacts are pruned or not, for the sort of
+        # the contacts of each env it ends with.
+        self._is_coop_prune = gs.backend != gs.cpu and self._solver.n_envs_ <= 0.5 * self.collider_config.n_gpu_cores
+
         # Initialize [state], which stores every data that are may be updated at every single simulation step
         config = self._solver.rigid_config
         self.collider_state = ColliderState(
@@ -412,6 +442,7 @@ class Collider:
                 (ColliderState.contact_sort_key, ColliderState.diff_contact_input): True,
                 "warm_start": True,
                 "pruning": True,
+                "coop_sort": True,
             },
             unused=dict(
                 box_box=not config.box_box_detection,
@@ -421,18 +452,10 @@ class Collider:
                 perturbed=not (self._is_split_narrowphase and not self._solver._options.enable_contact_patch),
                 pruning=not self.collider_config.has_prunable_contacts,
                 torsional_friction=not config.enable_torsional_friction,
+                # The cooperative kernel alone runs the cooperative sort (see func_clamp_prune_contacts_coop)
+                coop_sort=not self._is_coop_prune,
             ),
             requires_grad=config.requires_grad,
-        )
-
-        # The warp-per-env cooperative dedup kernel beats the one-env-per-thread fused kernel only while the GPU keeps
-        # spare occupancy: past half the cores in envs, the launch oversubscribes the SMs and the fused kernel wins.
-        self._use_coop_dedup = (
-            gs.backend != gs.cpu
-            and not self._solver.rigid_config.requires_grad
-            and self.collider_config.has_prunable_contacts
-            and (self._solver._options.contact_pruning_tolerance or 0.0) > 0.0
-            and self._solver.n_envs_ <= 0.5 * self.collider_config.n_gpu_cores
         )
 
     def _compute_geom_pair_idx(self):
@@ -715,6 +738,7 @@ class Collider:
         geom_pair_idx = np.full((n_geoms, n_geoms), fill_value=-1, dtype=gs.np_int)
         geom_pair_idx[row[valid_indices], col[valid_indices]] = np.arange(n_valid_geom_pairs, dtype=gs.np_int)
         geom_pair_idx[col[valid_indices], row[valid_indices]] = np.arange(n_valid_geom_pairs, dtype=gs.np_int)
+        geom_pair_idx.flags.writeable = False
 
         valid_geom_pairs = np.stack([row[valid_indices], col[valid_indices]], axis=1).astype(gs.np_int)
 
@@ -905,9 +929,9 @@ class Collider:
 
             pairs_mask = (slice(None), *envs_mask)
             normal = qd_to_torch(self.collider_state.contact_cache.normal, copy=False)
-            penetration = qd_to_torch(self.collider_state.contact_cache.penetration, copy=False)
+            depth_bound = qd_to_torch(self.collider_state.contact_cache.depth_bound, copy=False)
             assign_indexed_tensor(normal, pairs_mask, 0.0)
-            assign_indexed_tensor(penetration, pairs_mask, 0.0)
+            assign_indexed_tensor(depth_bound, pairs_mask, 0.0)
 
             if gs.backend == gs.metal:
                 torch.mps.synchronize()
@@ -920,7 +944,7 @@ class Collider:
                 envs_idx,
                 self.collider_state.is_first_time,
                 self.collider_state.contact_cache.normal,
-                self.collider_state.contact_cache.penetration,
+                self.collider_state.contact_cache.depth_bound,
                 self._solver.rigid_config,
             )
             return
@@ -968,7 +992,6 @@ class Collider:
             self.gjk.contact_0_gjk_state,
             self.mpr.multicontact_mpr_state,
             self.gjk.multicontact_gjk_state,
-            self._solver.constraint_solver.constraint_state,
             self._solver.dyn_info,
             self._solver.rigid_info,
             self.collider_info,
@@ -981,7 +1004,7 @@ class Collider:
             self.gjk.gjk_config,
             self._n_valid_geom_pairs > 0,
             self._is_split_narrowphase,
-            self._use_coop_dedup,
+            self._is_coop_prune,
             self._solver._errno,
         )
 
@@ -991,266 +1014,170 @@ class Collider:
         to_torch: bool = True,
         keep_batch_dim: bool = False,
         is_padded: bool = False,
+        envs_idx=None,
         *,
         copy: bool | None = True,
     ):
-        # The forces alone are None after a change of the velocities (see 'invalidated_by' in collider/data.py)
+        """Return the contacts the latest step or detection found, None while they are stale in an environment read.
+
+        The environments 'envs_idx' alone are read, all of them for None, in the order given along the batch dimension.
+        The contacts of the other environments may be stale. The forces alone are None after a change of the velocities
+        or a detection, until the next step.
+        """
+        envs_idx_t = self._solver.sim.sanitize_envs_idx(envs_idx)
         layout = (as_tensor, to_torch, keep_batch_dim, is_padded)
-        # Writing fresh sentinel-initialized padded buffers and gathering only the live contacts moves half the memory
-        # traffic of cloning cached full-capacity tensors, so skip caching and re-cloning when copy=True.
-        bypass_cache = bool(copy) and is_padded and gs.use_zerocopy
+        # Full reads cache per layout (except copy=True with is_padded, where gathering directly into fresh padded
+        # buffers avoids caching and cloning full-capacity tensors). Partial reads gather only 'envs_idx' directly.
+        use_cache = envs_idx is None and not (bool(copy) and is_padded)
+        n_contacts_sel = None
+        width = None
+        needs_metal_sync = False
         contacts_results = []
-        for keys, arrays, cache in self._contacts_caches:
-            results = cache.get()
+        for keys, cache in self._contacts_caches:
+            results = cache.get(envs_idx_t if envs_idx is not None else None)
             if results is None:
                 contacts_results.append(None)
-            elif bypass_cache:
-                contacts_results.append(self._get_contacts_fields(arrays, keys, *layout))
+            elif not use_cache or layout not in results:
+                if width is None:
+                    if is_padded:
+                        width = self.collider_state.contact_sort_idx.shape[0]
+                    elif len(envs_idx_t) == 0:
+                        width = 0
+                    else:
+                        with no_read_guard():
+                            n_contacts_all = qd_to_torch(self.collider_state.n_contacts, copy=None)
+                        n_contacts_sel = n_contacts_all if envs_idx is None else n_contacts_all[envs_idx_t]
+                        width = int(n_contacts_sel.max().item())
+                if n_contacts_sel is None and (
+                    (is_padded and keys is _CONTACT_POINT_KEYS)
+                    or (self._solver.n_envs > 0 and not as_tensor and not is_padded)
+                ):
+                    with no_read_guard():
+                        n_contacts_all = qd_to_torch(self.collider_state.n_contacts, copy=None)
+                    n_contacts_sel = n_contacts_all if envs_idx is None else n_contacts_all[envs_idx_t]
+                fields_data, launched = self._get_contacts_fields(
+                    keys, envs_idx, envs_idx_t, n_contacts_sel, width, *layout
+                )
+                needs_metal_sync = needs_metal_sync or launched
+                if use_cache:
+                    results[layout] = fields_data
+                contacts_results.append(fields_data)
             else:
-                if layout not in results:
-                    results[layout] = self._get_contacts_fields(arrays, keys, *layout)
                 contacts_results.append(results[layout])
+        if needs_metal_sync and gs.backend == gs.metal:
+            qd.sync()
         contact_points, contact_forces = contacts_results
         if contact_points is None:
             return None
         if contact_forces is None:
-            if self._solver.rigid_config.enable_torsional_friction:
-                contact_forces = {"force": None, "torque": None}
-            else:
-                contact_forces = {"force": None}
+            contact_forces = dict.fromkeys(self._contacts_caches[1].keys)
         contact_data = contact_points | contact_forces
-        if bypass_cache:
-            copy_value = torch.clone if to_torch else np.copy
-            contact_data["n_contacts"] = copy_value(contact_data["n_contacts"])
-        elif copy:
-            copy_value = torch.clone if to_torch else np.copy
-            # The ragged layout holds one entry per environment, in a tuple or in a list as the split returns it
-            for key, value in contact_data.items():
-                if isinstance(value, (tuple, list)):
-                    contact_data[key] = type(value)(map(copy_value, value))
-                elif value is not None:
-                    contact_data[key] = copy_value(value)
-        elif not to_torch:
-            # The reads asking for no copy share the result, which numpy alone can protect from their writes
-            for value in contact_data.values():
-                if value is not None:
-                    for array in value if isinstance(value, (tuple, list)) else (value,):
-                        array.flags.writeable = False
+        if use_cache:
+            if copy:
+                copy_value = torch.clone if to_torch else np.copy
+                for key, value in contact_data.items():
+                    if isinstance(value, tuple):
+                        contact_data[key] = tuple(map(copy_value, value))
+                    elif value is not None:
+                        contact_data[key] = copy_value(value)
+            elif not to_torch:
+                # Reads asking for no copy share the cached arrays, which numpy alone can protect from writes.
+                for value in contact_data.values():
+                    if value is not None:
+                        for array in value if isinstance(value, tuple) else (value,):
+                            array.flags.writeable = False
         return contact_data
+
+    def get_links_net_contact_force(self, envs_idx=None) -> torch.Tensor | None:
+        """Return the net force the contacts apply to every link in every environment, None while the forces are stale.
+
+        The forces must be fresh in the environments 'envs_idx' alone, all of them for None, those of the others being
+        left as the contacts stand. The tensor is shared by every read until the contacts change, so a caller handing it
+        out copies it first.
+        """
+        results = self._links_net_contact_force_cache.get(envs_idx)
+        if results is None:
+            return None
+        if "force" not in results:
+            tensor = torch.empty((self._solver.n_envs_, self._solver.n_links_, 3), dtype=gs.tc_float, device=gs.device)
+            if gs.backend == gs.metal:
+                torch.mps.synchronize()
+            with untracked_launches():
+                kernel_get_links_net_contact_force(tensor, self.collider_state, self._solver.rigid_config)
+            if gs.backend == gs.metal:
+                qd.sync()
+            results["force"] = tensor
+        return results["force"]
 
     def _get_contacts_fields(
         self,
-        arrays: tuple[qd.Tensor, ...],
         keys: tuple[str, ...],
+        envs_idx,
+        envs_idx_t: torch.Tensor,
+        n_contacts_sel: torch.Tensor | None,
+        width: int,
         as_tensor: bool,
         to_torch: bool,
         keep_batch_dim: bool,
         is_padded: bool,
-    ) -> dict[str, Any]:
-        contact_data = {}
+    ) -> tuple[dict[str, Any], bool]:
         n_envs = self._solver.n_envs
-        # Contacts are permuted through contact_sort_idx: trimmed reads gather via torch.gather over the small live
-        # count, while padded reads fill only the live prefix into fresh sentinel-initialized buffers to avoid
-        # gathering the full padded capacity.
-        if gs.use_zerocopy:
-            # The cache of the results checked the freshness of the arrays (see 'TrackedCache')
-            n_contacts_t, sort_idx_view, *fields = [qd_to_torch(array, transpose=True, copy=False) for array in arrays]
-            # 'is_padded' returns fixed-capacity tensors (plus per-env 'n_contacts'), skipping the
-            # 'n_contacts.max().item()' device->host sync that trimming to the live count needs.
-            if is_padded:
-                n_envs_, max_raw_contacts_ = sort_idx_view.shape
-                if keys is _CONTACT_POINT_KEYS:
-                    iout = torch.full((4, n_envs_, max_raw_contacts_), -1, dtype=gs.tc_int, device=gs.device)
-                    penetration = torch.zeros((n_envs_, max_raw_contacts_), dtype=gs.tc_float, device=gs.device)
-                    vout = torch.zeros((2, n_envs_, max_raw_contacts_, 3), dtype=gs.tc_float, device=gs.device)
-                    if gs.backend == gs.metal:
-                        torch.mps.synchronize()
-                    kernel_collider_get_contact_points_padded(
-                        iout, penetration, vout, self.collider_state, self._solver.rigid_config
+        n_envs_sel = len(envs_idx_t)
+        launched = n_envs_sel > 0 and width > 0
+
+        if keys is _CONTACT_POINT_KEYS:
+            iout = torch.full((4, n_envs_sel, width), -1, dtype=gs.tc_int, device=gs.device)
+            penetration = torch.zeros((n_envs_sel, width), dtype=gs.tc_float, device=gs.device)
+            vout = torch.zeros((2, n_envs_sel, width, 3), dtype=gs.tc_float, device=gs.device)
+            if launched:
+                if gs.backend == gs.metal:
+                    torch.mps.synchronize()
+                with untracked_launches():
+                    kernel_collider_get_contact_points(
+                        envs_idx_t, iout, penetration, vout, self.collider_state, self._solver.rigid_config
                     )
-                    fields = (*iout.unbind(0), penetration, *vout.unbind(0))
-                else:
-                    vout = torch.zeros((len(keys), n_envs_, max_raw_contacts_, 3), dtype=gs.tc_float, device=gs.device)
-                    if gs.backend == gs.metal:
-                        torch.mps.synchronize()
-                    kernel_collider_get_contact_forces_padded(vout, self.collider_state, self._solver.rigid_config)
-                    fields = vout.unbind(0)
-                if gs.backend == gs.metal:
-                    qd.sync()
-            else:
-                n_contacts_max = (n_contacts_t if n_envs == 0 else n_contacts_t.max()).item()
-                gather_idx_flat = sort_idx_view[:, :n_contacts_max]
-                # FIXME: MPS gathers zeros through an expanded index reading a zero-copy view of the quadrants
-                # buffers, while a contiguous one reads correctly.
-                gather_idx_vec = gather_idx_flat.unsqueeze(-1).expand(-1, -1, 3)
-                if gs.backend == gs.metal:
-                    gather_idx_vec = gather_idx_vec.contiguous()
-                pad_mask = (
-                    torch.arange(n_contacts_max, device=sort_idx_view.device)[None, :] >= n_contacts_t[:, None]
-                    if as_tensor and n_envs > 0
-                    else None
-                )
-
-            if n_envs > 0 and not as_tensor and not is_padded:
-                # The counts cross to the host once, rather than once per environment and per field
-                n_contacts = n_contacts_t.tolist()
-            for key, data in zip(keys, fields):
-                if not is_padded:
-                    # data shape is (n_envs_, max_raw_contacts) for scalars, with a trailing 3 axis for vectors.
-                    gidx = gather_idx_vec if data.dim() == 3 else gather_idx_flat
-                    data = data.gather(dim=1, index=gidx)
-                    if pad_mask is not None:
-                        mask = pad_mask if data.dim() == 2 else pad_mask[..., None]
-                        data.masked_fill_(mask, -1 if data.dtype == gs.tc_int else 0)
-                if n_envs == 0 and not keep_batch_dim:
-                    data = data[0]
-                if not to_torch:
-                    data = tensor_to_array(data)
-
-                if n_envs > 0 and not as_tensor:
-                    if is_padded:
-                        data = tuple(data[i_b : i_b + 1] if keep_batch_dim else data[i_b] for i_b in range(n_envs))
-                    elif keep_batch_dim:
-                        data = tuple(data[i_b : i_b + 1, :n_contacts_i] for i_b, n_contacts_i in enumerate(n_contacts))
-                    else:
-                        data = tuple(data[i_b, :n_contacts_i] for i_b, n_contacts_i in enumerate(n_contacts))
-
-                contact_data[key] = data
-
-            if is_padded and keys is _CONTACT_POINT_KEYS:
-                contact_data["n_contacts"] = n_contacts_t if to_torch else tensor_to_array(n_contacts_t)
-
-            return contact_data
-
-        # Find out how much dynamic memory must be allocated
-        n_contacts = qd_to_numpy(self.collider_state.n_contacts)
-        n_contacts_max = n_contacts.max().item()
-        # 'is_padded' is honored here too so the result matches the zero-copy path on every backend (this path
-        # already syncs to size its buffers, so padding only fixes the shape). Padding needs the dense rectangular
-        # layout, so force it even for a ragged (as_tensor=False) request; per-env slices are taken from it below.
-        dense = as_tensor or is_padded
-        n_contacts_arr = n_contacts
-        if dense:
-            out_size = n_contacts_max * max(n_envs, 1)
+            fields = (*iout.unbind(0), penetration, *vout.unbind(0))
         else:
-            *n_contacts_starts, out_size = np.cumsum(n_contacts)
-        n_contacts = n_contacts.tolist()
+            vout = torch.zeros((len(keys), n_envs_sel, width, 3), dtype=gs.tc_float, device=gs.device)
+            if launched:
+                if gs.backend == gs.metal:
+                    torch.mps.synchronize()
+                with untracked_launches():
+                    kernel_collider_get_contact_forces(envs_idx_t, vout, self.collider_state, self._solver.rigid_config)
+            fields = vout.unbind(0)
 
-        # Allocate output buffer
-        has_torque = self._solver.rigid_config.enable_torsional_friction
-        n_floats = 13 if has_torque else 10
-        if to_torch:
-            iout = torch.full((out_size, 4), -1, dtype=gs.tc_int, device=gs.device)
-            fout = torch.zeros((out_size, n_floats), dtype=gs.tc_float, device=gs.device)
-        else:
-            iout = np.full((out_size, 4), -1, dtype=gs.np_int)
-            fout = np.zeros((out_size, n_floats), dtype=gs.np_float)
-
-        # Copy contact data
-        if n_contacts_max > 0:
-            kernel_collider_get_contacts(iout, fout, self.collider_state, self._solver.rigid_config, dense)
-
-        # Build structured view (no copy)
-        if dense:
-            n_envs_ = max(n_envs, 1)
-            iout = iout.reshape((n_envs_, n_contacts_max, 4))
-            fout = fout.reshape((n_envs_, n_contacts_max, n_floats))
-            if is_padded:
-                # Widen from the live count to the fixed capacity the zero-copy path returns (contact buffers are
-                # sized max(max_raw_contacts, 1)). New slots keep the sentinel (-1 ints / 0 floats).
-                capacity = max(self.collider_info.max_raw_contacts[None], 1)
-                if to_torch:
-                    iout_full = torch.full((n_envs_, capacity, 4), -1, dtype=gs.tc_int, device=gs.device)
-                    fout_full = torch.zeros((n_envs_, capacity, n_floats), dtype=gs.tc_float, device=gs.device)
-                else:
-                    iout_full = np.full((n_envs_, capacity, 4), -1, dtype=gs.np_int)
-                    fout_full = np.zeros((n_envs_, capacity, n_floats), dtype=gs.np_float)
-                iout_full[:, :n_contacts_max] = iout
-                fout_full[:, :n_contacts_max] = fout
-                iout, fout = iout_full, fout_full
+        if launched and not to_torch and gs.backend == gs.metal:
+            qd.sync()
+            launched = False
+        n_contacts_list = n_contacts_sel.tolist() if n_envs > 0 and not as_tensor and not is_padded else None
+        contact_data = {}
+        for key, data in zip(keys, fields):
             if n_envs == 0 and not keep_batch_dim:
-                iout, fout = iout[0], fout[0]
-            if as_tensor or n_envs == 0:
-                iout_chunks = (iout[..., 0], iout[..., 1], iout[..., 2], iout[..., 3])
-                fout_chunks = (fout[..., 0], fout[..., 1:4], fout[..., 4:7], fout[..., 7:10])
-                if has_torque:
-                    fout_chunks = (*fout_chunks, fout[..., 10:13])
-                values = (*iout_chunks, *fout_chunks)
-            else:
-                # Ragged + padded, batched: one fixed-capacity slice per env (no host-side trim, no sync).
-                iout_envs = (iout[i : i + 1] if keep_batch_dim else iout[i] for i in range(n_envs))
-                fout_envs = (fout[i : i + 1] if keep_batch_dim else fout[i] for i in range(n_envs))
-                iout_chunks = ((io[..., 0], io[..., 1], io[..., 2], io[..., 3]) for io in iout_envs)
-                if has_torque:
-                    fout_chunks = (
-                        (fo[..., 0], fo[..., 1:4], fo[..., 4:7], fo[..., 7:10], fo[..., 10:13]) for fo in fout_envs
-                    )
+                data = data[0]
+            if not to_torch:
+                data = tensor_to_array(data)
+            if n_envs > 0 and not as_tensor:
+                if is_padded:
+                    data = tuple(data[i : i + 1] if keep_batch_dim else data[i] for i in range(n_envs_sel))
+                elif keep_batch_dim:
+                    data = tuple(data[i : i + 1, :c] for i, c in enumerate(n_contacts_list))
                 else:
-                    fout_chunks = ((fo[..., 0], fo[..., 1:4], fo[..., 4:7], fo[..., 7:10]) for fo in fout_envs)
-                values = (*zip(*iout_chunks), *zip(*fout_chunks))
-        else:
-            # Split smallest dimension first, then largest dimension
-            if n_envs == 0:
-                iout_chunks = (iout[..., 0], iout[..., 1], iout[..., 2], iout[..., 3])
-                fout_chunks = (fout[..., 0], fout[..., 1:4], fout[..., 4:7], fout[..., 7:10])
-                if has_torque:
-                    fout_chunks = (*fout_chunks, fout[..., 10:13])
-                values = (*iout_chunks, *fout_chunks)
-            elif n_contacts_max >= n_envs:
-                if to_torch:
-                    iout_chunks = torch.split(iout, n_contacts)
-                    fout_chunks = torch.split(fout, n_contacts)
-                else:
-                    iout_chunks = np.split(iout, n_contacts_starts)
-                    fout_chunks = np.split(fout, n_contacts_starts)
-                iout_chunks = ((out[..., 0], out[..., 1], out[..., 2], out[..., 3]) for out in iout_chunks)
-                if has_torque:
-                    fout_chunks = (
-                        (out[..., 0], out[..., 1:4], out[..., 4:7], out[..., 7:10], out[..., 10:13])
-                        for out in fout_chunks
-                    )
-                else:
-                    fout_chunks = ((out[..., 0], out[..., 1:4], out[..., 4:7], out[..., 7:10]) for out in fout_chunks)
-                values = (*zip(*iout_chunks), *zip(*fout_chunks))
-            else:
-                iout_chunks = (iout[..., 0], iout[..., 1], iout[..., 2], iout[..., 3])
-                fout_chunks = (fout[..., 0], fout[..., 1:4], fout[..., 4:7], fout[..., 7:10])
-                if has_torque:
-                    fout_chunks = (*fout_chunks, fout[..., 10:13])
-                if n_envs == 1:
-                    values = [(value,) for value in (*iout_chunks, *fout_chunks)]
-                else:
-                    if to_torch:
-                        iout_chunks = (torch.split(out, n_contacts) for out in iout_chunks)
-                        fout_chunks = (torch.split(out, n_contacts) for out in fout_chunks)
-                    else:
-                        iout_chunks = (np.split(out, n_contacts_starts) for out in iout_chunks)
-                        fout_chunks = (np.split(out, n_contacts_starts) for out in fout_chunks)
-                    values = (*iout_chunks, *fout_chunks)
+                    data = tuple(data[i, :c] for i, c in enumerate(n_contacts_list))
+            contact_data[key] = data
 
-        names = ("link_a", "link_b", "geom_a", "geom_b", "penetration", "position", "normal", "force")
-        if has_torque:
-            names = (*names, "torque")
-        contact_data.update((key, value) for key, value in zip(names, values) if key in keys)
+        if is_padded and keys is _CONTACT_POINT_KEYS:
+            n_contacts_out = n_contacts_sel.clone() if envs_idx is None else n_contacts_sel
+            contact_data["n_contacts"] = n_contacts_out if to_torch else tensor_to_array(n_contacts_out)
 
-        if is_padded:
-            contact_data["n_contacts"] = (
-                torch.as_tensor(n_contacts_arr, device=gs.device) if to_torch else n_contacts_arr
-            )
-
-        return contact_data
+        return contact_data, launched
 
     def backward(self, dL_dposition, dL_dnormal, dL_dpenetration):
         kernel_set_upstream_grad(dL_dposition, dL_dnormal, dL_dpenetration, self.collider_state)
-        self.backward_narrowphase()
-
-    def backward_narrowphase(self):
-        kernel_narrowphase_diff_convex_vs_convex.grad(
+        reverse_detection(
             self._solver.dyn_state,
             self.collider_state,
             self.mpr.mpr_state,
             self.gjk.gjk_state,
-            self.collider_state.diff_contact_input,
             self._solver.dyn_info,
             self._solver.rigid_info,
             self.collider_info,
@@ -1273,7 +1200,6 @@ def func_detection(
     contact_0_gjk_state: GJKState,
     multicontact_mpr_state: MPRState,
     multicontact_gjk_state: GJKState,
-    constraint_state: ConstraintState,
     dyn_info: DynInfo,
     rigid_info: RigidInfo,
     collider_info: ColliderInfo,
@@ -1286,26 +1212,18 @@ def func_detection(
     gjk_config: qd.template(),
     has_valid_geom_pairs: qd.template(),
     split_narrowphase: qd.template(),
-    coop_dedup: qd.template(),
+    coop_prune: qd.template(),
     errno: qd.Tensor,
 ):
     """Run the broad phase, the narrow phase and the contact pruning on the geom boxes of the forward kinematics.
 
     has_valid_geom_pairs is False when no geom pair can collide, in which case nothing runs. split_narrowphase runs the
-    convex narrow phase as a contact 0 pass followed by a multi-contact pass, on their own scratch states. coop_dedup
-    prunes the contacts cooperatively.
+    convex narrow phase as a contact 0 pass followed by a multi-contact pass, on their own scratch states. coop_prune
+    clamps, prunes and sorts the contacts of each env cooperatively.
     """
     if qd.static(has_valid_geom_pairs):
         func_broad_phase(
-            dyn_state,
-            collider_state,
-            constraint_state,
-            dyn_info,
-            rigid_info,
-            collider_info,
-            rigid_config,
-            collider_config,
-            errno,
+            dyn_state, collider_state, dyn_info, rigid_info, collider_info, rigid_config, collider_config, errno
         )
         if qd.static(split_narrowphase):
             func_narrowphase_contact_0(
@@ -1394,16 +1312,55 @@ def func_detection(
                 collider_config,
                 errno,
             )
-        if qd.static(coop_dedup):
-            func_clamp_prune_contacts_coop(dyn_state, collider_state, dyn_info, rigid_info, collider_info, errno)
+        if qd.static(coop_prune):
+            func_clamp_prune_contacts_coop(
+                dyn_state, collider_state, dyn_info, rigid_info, collider_info, rigid_config, collider_config, errno
+            )
         else:
             func_clamp_prune_contacts(
                 dyn_state, collider_state, rigid_info, collider_info, rigid_config, collider_config, errno
             )
-        if qd.static(rigid_config.requires_grad):
-            func_fill_diff_contact_input_plane(dyn_state, collider_state, dyn_info, rigid_config)
 
 
+def reverse_detection(
+    dyn_state,
+    collider_state,
+    mpr_state,
+    gjk_state,
+    dyn_info,
+    rigid_info,
+    collider_info,
+    mpr_info,
+    gjk_info,
+    rigid_config,
+    collider_config,
+    errno,
+):
+    """
+    Reverse a detection of the collisions, from the contacts it left, through the differentiable narrow phase.
+
+    The narrow phase recomputes each contact from the geom poses and the inputs the detection saved for it, which its
+    autodiff reverses in place of the detection itself (see kernel_narrowphase_diff_convex_vs_convex). Autodiff clears
+    the adjoint of every contact it recomputes once consumed, so that those of the substep before start from zero.
+    """
+    kernel_narrowphase_diff_convex_vs_convex.grad(
+        dyn_state,
+        collider_state,
+        mpr_state,
+        gjk_state,
+        collider_state.diff_contact_input,
+        dyn_info,
+        rigid_info,
+        collider_info,
+        mpr_info,
+        gjk_info,
+        rigid_config,
+        collider_config,
+        errno,
+    )
+
+
+@register_custom_backward(reverse_detection)
 @qd.kernel(graph=True, fastcache=True)
 def kernel_detection(
     dyn_state: DynState,
@@ -1415,7 +1372,6 @@ def kernel_detection(
     contact_0_gjk_state: GJKState,
     multicontact_mpr_state: MPRState,
     multicontact_gjk_state: GJKState,
-    constraint_state: ConstraintState,
     dyn_info: DynInfo,
     rigid_info: RigidInfo,
     collider_info: ColliderInfo,
@@ -1428,7 +1384,7 @@ def kernel_detection(
     gjk_config: qd.template(),
     has_valid_geom_pairs: qd.template(),
     split_narrowphase: qd.template(),
-    coop_dedup: qd.template(),
+    coop_prune: qd.template(),
     errno: qd.Tensor,
 ):
     """Detect the collisions of every environment, captured as one graph."""
@@ -1442,7 +1398,6 @@ def kernel_detection(
         contact_0_gjk_state=contact_0_gjk_state,
         multicontact_mpr_state=multicontact_mpr_state,
         multicontact_gjk_state=multicontact_gjk_state,
-        constraint_state=constraint_state,
         dyn_info=dyn_info,
         rigid_info=rigid_info,
         collider_info=collider_info,
@@ -1455,6 +1410,6 @@ def kernel_detection(
         gjk_config=gjk_config,
         has_valid_geom_pairs=has_valid_geom_pairs,
         split_narrowphase=split_narrowphase,
-        coop_dedup=coop_dedup,
+        coop_prune=coop_prune,
         errno=errno,
     )

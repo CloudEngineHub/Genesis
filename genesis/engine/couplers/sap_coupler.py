@@ -50,7 +50,6 @@ from genesis.engine.solvers.fem_solver import (
 )
 from genesis.engine.solvers.rigid.abd.forward_kinematics import kernel_update_all_verts
 from genesis.engine.solvers.rigid.collider.broadphase import func_is_link_pair_bound
-from genesis.engine.solvers.rigid.constraint.data import ConstraintState
 from genesis.engine.solvers.rigid.constraint.solver import func_equality_link_rows, func_mark_link_constrained
 from genesis.engine.solvers.rigid.data import (
     DOFS,
@@ -1073,14 +1072,12 @@ class RigidTetsQuery(BoxQuery):
         self,
         results: BVHQueryResults,
         rigid_geoms: RigidRigidGeoms,
-        constraint_state: ConstraintState,
         geoms_info: GeomsInfo,
         equalities_info: EqualitiesInfo,
         rigid_info: RigidInfo,
     ) -> None:
         super().__init__(results)
         self.rigid_geoms = rigid_geoms
-        self.constraint_state = constraint_state
         self.geoms_info = geoms_info
         self.equalities_info = equalities_info
         self.rigid_info = rigid_info
@@ -1097,9 +1094,7 @@ class RigidTetsQuery(BoxQuery):
         if is_kept:
             i_la = self.geoms_info.link_idx[i_inst]
             i_lb = self.geoms_info.link_idx[i_gb]
-            is_kept = not func_is_link_pair_bound(
-                i_la, i_lb, i_b, self.constraint_state, self.equalities_info, self.rigid_info
-            )
+            is_kept = not func_is_link_pair_bound(i_la, i_lb, i_b, self.equalities_info, self.rigid_info)
         return is_kept
 
     @qd.func
@@ -1390,13 +1385,12 @@ class SAPCoupler(BuildableMixin, BatchedMixin, ErrnoMixin, CheckpointMixin, RBC)
                 for geom in self.rigid_solver.geoms
                 if (geom.contype or geom.conaffinity) and geom.idx != ground_geom_idx
             ]
-            geom_pair_idx = qd_to_numpy(self.rigid_solver.collider.collider_info.geom_pair_idx, transpose=True)
+            geom_pair_idx = self.rigid_solver.collider.geom_pair_idx
             # An empty selection keeps its integer type to index the table
             geoms_idx = np.array([geom.idx for geom in volume_geoms], dtype=gs.np_int)
             pairs_idx = geom_pair_idx[np.ix_(geoms_idx, geoms_idx)]
             assert (np.diagonal(pairs_idx) == -1).all()
-            # The table only fills the entry of each pair whose first geom is the lower one
-            is_paired = ((pairs_idx >= 0) | (pairs_idx.T >= 0)).any(axis=-1)
+            is_paired = (pairs_idx >= 0).any(axis=-1)
             rigid_rigid_geoms = [geom for geom, is_geom_paired in zip(volume_geoms, is_paired) if is_geom_paired]
             self._has_rigid_rigid_contact = len(rigid_rigid_geoms) > 0
             has_tet_contact |= self._has_rigid_rigid_contact
@@ -1856,7 +1850,6 @@ class SAPCoupler(BuildableMixin, BatchedMixin, ErrnoMixin, CheckpointMixin, RBC)
         if self._has_link_equalities:
             kernel_update_link_equalities(
                 rigid_solver.dyn_state,
-                rigid_solver.constraint_solver.constraint_state,
                 rigid_solver.dyn_info,
                 rigid_solver.rigid_info,
                 self.sap_info,
@@ -2088,7 +2081,6 @@ def kernel_compute_fem_surface_tet_aabb(fem_state: FEMState, bvh_leaves: BVHLeav
 @qd.kernel(fastcache=True)
 def kernel_update_link_equalities(
     dyn_state: DynState,
-    constraint_state: ConstraintState,
     dyn_info: DynInfo,
     rigid_info: RigidInfo,
     sap_info: SAPInfo,
@@ -2096,7 +2088,7 @@ def kernel_update_link_equalities(
     link_equality_handler: qd.template(),
 ):
     """Build the constraints of the equalities coupling two links of every environment (see LinkEqualityHandler)."""
-    link_equality_handler.func_update(dyn_state, constraint_state, dyn_info, rigid_info, sap_info, rigid_config)
+    link_equality_handler.func_update(dyn_state, dyn_info, rigid_info, sap_info, rigid_config)
 
 
 @qd.kernel(fastcache=True)
@@ -5539,7 +5531,6 @@ class LinkEqualityHandler(DelassusRegularizationMixin, RBC):
     def func_update(
         self,
         dyn_state: DynState,
-        constraint_state: ConstraintState,
         dyn_info: DynInfo,
         rigid_info: RigidInfo,
         sap_info: SAPInfo,
@@ -5552,10 +5543,8 @@ class LinkEqualityHandler(DelassusRegularizationMixin, RBC):
         for i_b in range(n_envs):
             self.link_equalities.n_constraints[i_b] = 0
         for i_b, i_eq in qd.ndrange(n_envs, self.link_equalities.constraints.env_idx.shape[0] // n_envs):
-            if (
-                i_eq < constraint_state.n_equalities[i_b]
-                and dyn_info.equalities.eq_type[i_eq, i_b] != gs.EQUALITY_TYPE.JOINT
-            ):
+            n_equalities = rigid_info.n_equalities[None] + dyn_info.equalities.n_dynamic_constraints[i_b]
+            if i_eq < n_equalities and dyn_info.equalities.eq_type[i_eq, i_b] != gs.EQUALITY_TYPE.JOINT:
                 qd.atomic_add(self.link_equalities.n_constraints[i_b], 1)
                 i_con = qd.atomic_add(self.link_equalities.n_constraints_batch[None], 1)
                 _n_rows, point1, point2, lin_dirs, ang_dirs, errors, _rows_invweight = func_equality_link_rows(
@@ -6869,7 +6858,6 @@ class RigidFloorContactHandler(FloorContactMixin, RigidContactHandler):
         rigid_solver = simulator.rigid_solver
         # The equalities of the environments, whose dynamic welds and screws to the ground drop the floor contacts of
         # their links, as the collider does (see func_is_link_pair_bound)
-        self.constraint_state = rigid_solver.constraint_solver.constraint_state
         self.equalities_info = rigid_solver.dyn_info.equalities
         self.rigid_info = rigid_solver.rigid_info
         # The key of a pair is its vertex
@@ -6919,9 +6907,7 @@ class RigidFloorContactHandler(FloorContactMixin, RigidContactHandler):
             ) == 0:
                 continue
             i_l_ground = geoms_info.link_idx[i_g_ground]
-            if func_is_link_pair_bound(
-                i_l, i_l_ground, i_b, self.constraint_state, self.equalities_info, self.rigid_info
-            ):
+            if func_is_link_pair_bound(i_l, i_l_ground, i_b, self.equalities_info, self.rigid_info):
                 continue
             i_v_state = verts_info.verts_state_idx[i_v]
             pos_v = free_verts_state.pos[i_v_state, i_b]
@@ -7285,7 +7271,7 @@ class RigidRigidContactHandler(GeomsTreeMixin, RigidContactHandler):
         geoms_n_tets = np.zeros(rigid_solver.n_geoms, dtype=gs.np_int)
         for volume in rigid_volumes:
             geoms_n_tets[volume.geom_idx] = len(volume.elems)
-        geoms_is_pair = (geom_pair_idx >= 0) | (geom_pair_idx.T >= 0)
+        geoms_is_pair = geom_pair_idx >= 0
         n_pairs_max = int(np.triu(np.outer(geoms_n_tets, geoms_n_tets) * geoms_is_pair, k=1).sum())
         max_contacts, max_candidates = get_contact_capacities(options, n_pairs_max, n_pairs_max)
         self.max_contact_candidates_batch = max_candidates * rigid_solver.n_envs_
@@ -7327,7 +7313,6 @@ class RigidRigidContactHandler(GeomsTreeMixin, RigidContactHandler):
             RigidTetsQuery(
                 self.broad_pairs,
                 self.rigid_geoms,
-                rigid_solver.constraint_solver.constraint_state,
                 rigid_solver.dyn_info.geoms,
                 rigid_solver.dyn_info.equalities,
                 rigid_solver.rigid_info,

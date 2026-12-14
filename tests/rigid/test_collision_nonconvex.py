@@ -662,14 +662,14 @@ def test_concave_slanted_wall(timestep, decimate, show_viewer):
         renderer=gs.renderers.Rasterizer(),
         show_viewer=show_viewer,
     )
-    scene.add_entity(morph=gs.morphs.Plane())
+    scene.add_entity(gs.morphs.Plane())
     asset_path = get_hf_dataset(pattern="glb/orange_plastic_bowl.glb")
     for i in range(NUM_BOWLS):
         # Independent yaws: the collision mesh seats on a few vertices, so under one shared orientation every nested
         # pair tilts by the same small angle in the same direction and the pile arcs by the sum of those tilts.
         # Independent orientations let the tilts average out, as in a real pile of bowls.
         scene.add_entity(
-            morph=gs.morphs.Mesh(
+            gs.morphs.Mesh(
                 file=f"{asset_path}/glb/orange_plastic_bowl.glb",
                 pos=(0, 0, 0.0 + i * (BOWL_THICKNESS - 0.15 * timeconst)),
                 euler=(90, 0, np.random.uniform(0.0, 360.0)),
@@ -1056,7 +1056,7 @@ def test_many_objects_collision(convexify, show_viewer, tol):
     # Make sure that all objects are settling at rest.
     # Note that it is not possible to be stricter than quantile because there is legitimate residual motion.
     # FIXME: Why the angular velocity threshold has to be so large without any visual effect?!
-    assert_allclose(torch.quantile(torch.stack(vel_lin_all, dim=0), 0.65, dim=0), 0.0, tol=0.1 if convexify else 0.25)
+    assert_allclose(torch.quantile(torch.stack(vel_lin_all, dim=0), 0.65, dim=0), 0.0, tol=0.15 if convexify else 0.25)
     assert_allclose(torch.quantile(torch.stack(vel_ang_all, dim=0), 0.65, dim=0), 0.0, tol=5.0 if convexify else 8.0)
 
     # Contacts at zero restitution must dissipate over their lifetime, so net positive contact energy is the

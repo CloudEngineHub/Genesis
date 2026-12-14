@@ -1,13 +1,12 @@
 import quadrants as qd
 
 import genesis as gs
-import genesis.utils.geom as gu
 import genesis.utils.simt as su
 from genesis.engine.solvers.rigid.collider.data import ColliderState
 from genesis.engine.solvers.rigid.data import DynInfo, DynState, RigidInfo
 
 from ..abd.misc import func_equality_links, func_wake_up_link
-from ..collider.contact import func_contact_order_key, func_promote_woken_contacts_per_env
+from ..collider.contact import func_promote_woken_contacts_per_env
 from .data import ConstraintState
 
 
@@ -279,15 +278,16 @@ def func_build_islands_per_env(
     the mass matrix over its dofs, the scale of its convergence tests) and, under hibernation, its sleeping flag. The
     sleepers of an island an awake link reaches wake here, with their kept contacts
     (func_promote_woken_contacts_per_env). A settled island falls asleep after the solve
-    (func_hibernate_island_if_settled). The caller sorts the live contacts and, on the CPU skyline path, reorders each
-    island's dofs by contact adjacency (func_reorder_island_dofs_per_env).
+    (func_hibernate_island_if_settled). The live contacts come sorted from the collision detection (see
+    func_clamp_prune_contacts). On the CPU skyline path, the caller reorders the dofs of each island by contact
+    adjacency (func_reorder_island_dofs_per_env).
     """
     n_trees = rigid_info.trees_root_idx.shape[0]
     n_links = rigid_info.links_tree_idx.shape[0]
     # The live contacts follow the kept ones of the sleepers (see n_contacts_hibernated in collider/data.py)
     i_c_live_start = collider_state.n_contacts_hibernated[i_b]
     n_contacts_live = collider_state.n_contacts[i_b] - i_c_live_start
-    n_equalities = constraint_state.n_equalities[i_b]
+    n_equalities = rigid_info.n_equalities[None] + dyn_info.equalities.n_dynamic_constraints[i_b]
     n_edges = n_contacts_live + n_equalities
     # An env with no sleeper (see n_awake_dofs in rigid/data.py) has no chain edge to union, no island flag to derive
     # and no sleeper to wake
@@ -371,7 +371,10 @@ def func_build_islands_per_env(
         # dof-less tree trips on its island of -1. The guard skips that loop, which iterates over no dof anyway.
         if i_island >= 0:
             i_d_tree_start = rigid_info.trees_dof_start[i_t]
-            for i_d in range(i_d_tree_start, i_d_tree_start + rigid_info.trees_n_dofs[i_t]):
+            for i_d_ in range(rigid_info.trees_n_dofs[i_t]):
+                i_d = i_d_tree_start + i_d_
+                if qd.static(rigid_config.sparse_solve):
+                    i_d = rigid_info.dofs_postorder_idx[i_d]
                 i_d_next = constraint_state.island.dof_slices.next_idx[i_island, i_b]
                 constraint_state.island.dofs_idx[i_d_next, i_b] = i_d
                 constraint_state.island.dofs_slot_idx[i_d, i_b] = (
@@ -383,9 +386,12 @@ def func_build_islands_per_env(
                     constraint_state.island.inertia[i_island, i_b] + rigid_info.mass_mat[i_d, i_d, i_b]
                 )
     for i_island in range(n_islands):
-        constraint_state.island.dof_range_start[i_island, i_b] = func_dof_range_start_per_island(
-            i_island, i_b, constraint_state
-        )
+        if qd.static(rigid_config.sparse_solve):
+            constraint_state.island.dof_range_start[i_island, i_b] = -1
+        else:
+            constraint_state.island.dof_range_start[i_island, i_b] = func_dof_range_start_per_island(
+                i_island, i_b, constraint_state
+            )
 
     # An island is hibernated unless one of its links is awake. The sleeping links of an awake island then wake, so an
     # island is solved whole or sleeps whole: a sleeper an awake dynamic link reaches, by a contact or an equality
@@ -417,9 +423,9 @@ def func_build_single_island_per_env(
     """Write the partition of one env of a single-island scene serially: one island holding every dof in order.
 
     The lists are the identity and the island's inertia the trace of the mass matrix. Reserved for scenes off the CPU
-    skyline path, which alone reads the tree labels the full build resolves (see _func_sort_contacts_and_build_islands
-    in solver.py). The link labels, and under hibernation the link list of the awake island, are written once at build
-    (see ConstraintSolver.__init__). An env holding a sleeper takes the full build.
+    skyline path, which alone reads the tree labels the full build resolves (see _func_build_islands in solver.py). The
+    link labels, and under hibernation the link list of the awake island, are written once at build (see
+    ConstraintSolver.__init__). An env holding a sleeper takes the full build.
     """
     n_dofs = constraint_state.island.dofs_idx.shape[0]
     constraint_state.island.n_islands[i_b] = 1
@@ -506,7 +512,7 @@ def func_build_islands_coop_per_env(
     # The live contacts follow the kept ones of the sleepers (see n_contacts_hibernated in collider/data.py)
     i_c_live_start = collider_state.n_contacts_hibernated[i_b]
     n_contacts_live = collider_state.n_contacts[i_b] - i_c_live_start
-    n_equalities = constraint_state.n_equalities[i_b]
+    n_equalities = rigid_info.n_equalities[None] + dyn_info.equalities.n_dynamic_constraints[i_b]
     n_edges = n_contacts_live + n_equalities
     # Every lane reads the env's sleeper gate, see func_build_islands_per_env
     has_sleepers = False
@@ -766,9 +772,10 @@ def func_reorder_island_dofs_per_env(
 
     The build-time DOF order says nothing about which trees end up in contact, so a settled pile otherwise produces a
     near-dense skyline; ordering trees by contact adjacency shrinks the envelope the factor, rank-1 updates and
-    triangular solves sweep. Trees stay contiguous with their DOFs in original relative order, preserving the local
-    contiguity of the mass blocks. Every per-island consumer addresses nt_H through (dofs_idx, dofs_slot_idx) pairs with
-    island-local triangle orientation, so a non-monotonic dofs_idx only changes where blocks are stored.
+    triangular solves sweep. Trees stay contiguous with each tree's DOFs in leaves-to-root (post-order) sequence (see
+    dofs_postorder_idx in rigid/data.py), eliminating branches before their ancestors. Every per-island consumer
+    addresses nt_H through (dofs_idx, dofs_slot_idx) pairs with island-local triangle orientation, so a non-monotonic
+    dofs_idx only changes where blocks are stored.
     """
     n_trees = rigid_info.trees_root_idx.shape[0]
     n_islands = constraint_state.island.n_islands[i_b]
@@ -881,10 +888,10 @@ def func_reorder_island_dofs_per_env(
                         n_trees_ordered = n_trees_ordered + 1
                 n_trees_expanded = n_trees_expanded + 1
 
-        # Rebuild dofs_idx with trees in REVERSE Cuthill-McKee order, each tree's dofs in ascending order. The per-slot
-        # tree scan is O(n_trees_island * n_trees), dominated by the BFS neighbor sweep above (O(n_trees_island *
-        # n_contacts_island)), so it is not worth a per-slot tree buffer. The list leaves build order, so the sweeps
-        # read it.
+        # Rebuild dofs_idx with trees in REVERSE Cuthill-McKee order and each tree's dofs in leaves-to-root
+        # (post-order) sequence (see dofs_postorder_idx in rigid/data.py). The per-slot tree scan is O(n_trees_island *
+        # n_trees), dominated by the BFS neighbor sweep above (O(n_trees_island * n_contacts_island)), so it is not
+        # worth a per-slot tree buffer. The list leaves build order, so the sweeps read it.
         constraint_state.island.dof_range_start[i_island, i_b] = -1
         i_d_next = constraint_state.island.dof_slices.start[i_island, i_b]
         for i_t_ in range(n_trees_island):
@@ -895,152 +902,11 @@ def func_reorder_island_dofs_per_env(
                     and constraint_state.island.rcm_trees_slot_idx[i_t, i_b] == j_t_
                 ):
                     i_d_tree_start = rigid_info.trees_dof_start[i_t]
-                    for i_d in range(i_d_tree_start, i_d_tree_start + rigid_info.trees_n_dofs[i_t]):
+                    for i_d_ in range(rigid_info.trees_n_dofs[i_t]):
+                        i_d = rigid_info.dofs_postorder_idx[i_d_tree_start + i_d_]
                         constraint_state.island.dofs_idx[i_d_next, i_b] = i_d
                         constraint_state.island.dofs_slot_idx[i_d, i_b] = (
                             i_d_next - constraint_state.island.dof_slices.start[i_island, i_b]
                         )
                         i_d_next = i_d_next + 1
         i_t_start = i_t_start + n_trees_island
-
-
-@qd.func
-def func_sort_contacts_coop_per_env(
-    i_b: int, tid: int, dyn_state: DynState, collider_state: ColliderState, constraint_state: ConstraintState
-):
-    """Sort the contacts of one env in the order of func_sort_contacts_per_env with the BLOCK_DIM lanes of its block.
-
-    Every contact takes the rank of its key among all of them, equal keys ranking by input position, which is the
-    stable order the serial insertion sort yields.
-
-    The input order moves to contacts_idx and the position keys to contact_sort_key first, so the ranks scatter straight
-    into contact_sort_idx.
-    """
-    BLOCK_DIM = qd.static(32)
-    RANK_SORT_MAX_CONTACTS = qd.static(64)
-    i_c_start = collider_state.n_contacts_hibernated[i_b]
-    i_c_end = collider_state.n_contacts[i_b]
-    n_live = i_c_end - i_c_start
-    for i_chunk_ in range((n_live + BLOCK_DIM - 1) // BLOCK_DIM):
-        i_c_ = i_chunk_ * BLOCK_DIM + tid
-        if i_c_ < n_live:
-            i_c = collider_state.contact_sort_idx[i_c_start + i_c_, i_b]
-            i_gb = collider_state.contact_data.geom_b_idx[i_c, i_b]
-            pos = gu.qd_inv_transform_by_quat(
-                collider_state.contact_data.pos[i_c, i_b] - dyn_state.geoms.pos[i_gb, i_b],
-                dyn_state.geoms.quat[i_gb, i_b],
-            )
-            constraint_state.island.contacts_idx[i_c_start + i_c_, i_b] = i_c
-            collider_state.contact_sort_key[i_c_start + i_c_, i_b] = func_contact_order_key(pos)
-    qd.simt.block.sync()
-    if n_live <= RANK_SORT_MAX_CONTACTS:
-        for i_chunk_ in range((n_live + BLOCK_DIM - 1) // BLOCK_DIM):
-            i_c_ = i_chunk_ * BLOCK_DIM + tid
-            if i_c_ < n_live:
-                i_c = constraint_state.island.contacts_idx[i_c_start + i_c_, i_b]
-                i_ga = collider_state.contact_data.geom_a_idx[i_c, i_b]
-                i_gb = collider_state.contact_data.geom_b_idx[i_c, i_b]
-                key_i = collider_state.contact_sort_key[i_c_start + i_c_, i_b]
-                rank = 0
-                for j_c_ in range(n_live):
-                    j_c = constraint_state.island.contacts_idx[i_c_start + j_c_, i_b]
-                    j_ga = collider_state.contact_data.geom_a_idx[j_c, i_b]
-                    is_before = j_ga < i_ga
-                    if not is_before and j_ga == i_ga:
-                        j_gb = collider_state.contact_data.geom_b_idx[j_c, i_b]
-                        if j_gb < i_gb:
-                            is_before = True
-                        elif j_gb == i_gb:
-                            key_j = collider_state.contact_sort_key[i_c_start + j_c_, i_b]
-                            is_before = key_j < key_i or (key_j == key_i and j_c_ < i_c_)
-                    if is_before:
-                        rank = rank + 1
-                collider_state.contact_sort_idx[i_c_start + rank, i_b] = i_c
-    else:
-        # O(C log^2 C) bitonic sort over original slot indices 0..n_live-1 in contact_sort_idx, breaking ties by
-        # original slot index so the order matches the stable serial insertion sort bit-for-bit.
-        for i_chunk_ in range((n_live + BLOCK_DIM - 1) // BLOCK_DIM):
-            k_c_ = i_chunk_ * BLOCK_DIM + tid
-            if k_c_ < n_live:
-                collider_state.contact_sort_idx[i_c_start + k_c_, i_b] = k_c_
-        qd.simt.block.sync()
-        n_levels = qd.i32(32 - qd.math.clz(qd.u32(n_live - 1)))
-        n_half = 1 << (n_levels - 1)
-        for i_level in range(n_levels):
-            for i_step in range(i_level + 1):
-                slot_mask = 1 << (i_level - i_step)
-                if i_step == 0:
-                    slot_mask = (2 << i_level) - 1
-                i_bit_pair = i_level - i_step
-                for i_chunk_ in range((n_half + BLOCK_DIM - 1) // BLOCK_DIM):
-                    i_cmp = i_chunk_ * BLOCK_DIM + tid
-                    p_i = ((i_cmp >> i_bit_pair) << (i_bit_pair + 1)) | (i_cmp & ((1 << i_bit_pair) - 1))
-                    p_j = p_i ^ slot_mask
-                    if p_j < n_live:
-                        s_i = collider_state.contact_sort_idx[i_c_start + p_i, i_b]
-                        s_j = collider_state.contact_sort_idx[i_c_start + p_j, i_b]
-                        i_c = constraint_state.island.contacts_idx[i_c_start + s_i, i_b]
-                        j_c = constraint_state.island.contacts_idx[i_c_start + s_j, i_b]
-                        i_ga = collider_state.contact_data.geom_a_idx[i_c, i_b]
-                        j_ga = collider_state.contact_data.geom_a_idx[j_c, i_b]
-                        is_j_before = j_ga < i_ga
-                        if not is_j_before and j_ga == i_ga:
-                            i_gb = collider_state.contact_data.geom_b_idx[i_c, i_b]
-                            j_gb = collider_state.contact_data.geom_b_idx[j_c, i_b]
-                            if j_gb < i_gb:
-                                is_j_before = True
-                            elif j_gb == i_gb:
-                                key_i = collider_state.contact_sort_key[i_c_start + s_i, i_b]
-                                key_j = collider_state.contact_sort_key[i_c_start + s_j, i_b]
-                                is_j_before = key_j < key_i or (key_j == key_i and s_j < s_i)
-                        if is_j_before:
-                            collider_state.contact_sort_idx[i_c_start + p_i, i_b] = s_j
-                            collider_state.contact_sort_idx[i_c_start + p_j, i_b] = s_i
-                qd.simt.block.sync()
-        for i_chunk_ in range((n_live + BLOCK_DIM - 1) // BLOCK_DIM):
-            k_c_ = i_chunk_ * BLOCK_DIM + tid
-            if k_c_ < n_live:
-                s_k = collider_state.contact_sort_idx[i_c_start + k_c_, i_b]
-                collider_state.contact_sort_idx[i_c_start + k_c_, i_b] = constraint_state.island.contacts_idx[
-                    i_c_start + s_k, i_b
-                ]
-
-
-@qd.func
-def func_sort_contacts_per_env(
-    i_b: int, i_c_start: int, i_c_end: int, dyn_state: DynState, collider_state: ColliderState
-):
-    """Insertion-sort contact_sort_idx[i_c_start : i_c_end] of one env by a deterministic total order.
-
-    The order is (geom_a_idx, geom_b_idx, then the contact position along one direction in the frame of geom i_gb), a
-    pure function of contact data, so it is independent of the racy atomic_add narrowphase layout. The position is taken
-    in that frame because a world coordinate carries the orientation of the whole scene, which makes the order of a
-    scene and of a rigidly rotated copy of it differ. Geom i_gb carries the frame since the pair is canonically ordered
-    by geom type and a plane, whose frame stays put while the scene turns, sorts first. Leading with the geom pair keeps
-    each pair's contacts contiguous, so the frame is fixed across every position comparison the sort reaches; the
-    position reduces to one scalar there, see func_contact_order_key.
-    """
-    for i_c_ in range(1, i_c_end - i_c_start):
-        i_c = collider_state.contact_sort_idx[i_c_start + i_c_, i_b]
-        i_ga = collider_state.contact_data.geom_a_idx[i_c, i_b]
-        i_gb = collider_state.contact_data.geom_b_idx[i_c, i_b]
-        pos_rel_i = collider_state.contact_data.pos[i_c, i_b] - dyn_state.geoms.pos[i_gb, i_b]
-        pos_i = gu.qd_inv_transform_by_quat(pos_rel_i, dyn_state.geoms.quat[i_gb, i_b])
-        j_c_ = i_c_ - 1
-        while j_c_ >= 0:
-            j_c = collider_state.contact_sort_idx[i_c_start + j_c_, i_b]
-            j_ga = collider_state.contact_data.geom_a_idx[j_c, i_b]
-            j_gb = collider_state.contact_data.geom_b_idx[j_c, i_b]
-            is_before = j_ga < i_ga
-            if not is_before and j_ga == i_ga:
-                if j_gb < i_gb:
-                    is_before = True
-                elif j_gb == i_gb:
-                    pos_rel_j = collider_state.contact_data.pos[j_c, i_b] - dyn_state.geoms.pos[j_gb, i_b]
-                    pos_j = gu.qd_inv_transform_by_quat(pos_rel_j, dyn_state.geoms.quat[j_gb, i_b])
-                    is_before = func_contact_order_key(pos_j) <= func_contact_order_key(pos_i)
-            if is_before:
-                break
-            collider_state.contact_sort_idx[i_c_start + j_c_ + 1, i_b] = j_c
-            j_c_ = j_c_ - 1
-        collider_state.contact_sort_idx[i_c_start + j_c_ + 1, i_b] = i_c

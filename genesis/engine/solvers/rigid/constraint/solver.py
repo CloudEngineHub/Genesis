@@ -19,11 +19,11 @@ from genesis.engine.solvers.rigid.abd.misc import (
 )
 from genesis.engine.solvers.rigid.collider.data import ColliderState
 from genesis.engine.solvers.rigid.data import RIGID_ERROR_CODE, DynInfo, DynState, LinksState, RigidInfo
+from genesis.engine.state_change import untracked_launches
 from genesis.grad.bridge import no_grad, replayed_by
 from genesis.utils.data import DataItem, eoa, iter_data
 from genesis.utils.misc import assign_indexed_tensor, broadcast_tensor, indices_to_mask, qd_to_numpy, qd_to_torch
 
-from ..collider.contact import func_add_contacts_force_to_links_per_env
 from . import backward as backward_constraint_solver, linesearch, noslip as constraint_noslip
 from .data import ConstraintState
 from .island import (
@@ -34,8 +34,6 @@ from .island import (
     func_group_rows_by_island_coop_per_env,
     func_group_rows_by_island_per_env,
     func_reorder_island_dofs_per_env,
-    func_sort_contacts_coop_per_env,
-    func_sort_contacts_per_env,
 )
 
 
@@ -172,16 +170,6 @@ class ConstraintSolver:
         self.max_constraint_rows_ = max(1, self.max_constraint_rows)
 
         solver, config = self._solver, rigid_solver.rigid_config
-        # A Jacobian row reaches the dofs of the kinematic chains of the two links it couples. Each pass of the walk
-        # moves every link one ancestor up, adding the dofs of the ancestor it passes to its chain.
-        links_n_dofs = np.array([link.n_dofs for link in solver.links], dtype=gs.np_int)
-        links_parent_idx = np.array([link.parent_idx for link in solver.links], dtype=gs.np_int)
-        links_chain_n_dofs = links_n_dofs.copy()
-        links_ancestor_idx = links_parent_idx
-        while (links_ancestor_idx >= 0).any():
-            has_ancestor = links_ancestor_idx >= 0
-            links_chain_n_dofs += np.where(has_ancestor, links_n_dofs[links_ancestor_idx], 0)
-            links_ancestor_idx = np.where(has_ancestor, links_parent_idx[links_ancestor_idx], -1)
         # One update slot per fused update of the per-island factor, one for the whole-env factor of a single island
         nt_vec_n_slots = config.hessian_rank_update_k if self.sparse_solve or not config.is_single_island else 1
         n_tile_classes = len(island_tile_caps(config.island_tile_cap_first, config.island_tile_cap_last))
@@ -201,7 +189,7 @@ class ConstraintSolver:
                 contacts=rigid_solver._options.max_contacts,
                 rows_per_contact=rows_per_contact,
                 nt_vec_slots=nt_vec_n_slots,
-                jac_dofs=min(solver.n_dofs_, max(2, 2 * links_chain_n_dofs.max(initial=0))),
+                jac_dofs=min(solver.n_dofs_, max(2, 2 * solver._links_chain_n_dofs.max(initial=0))),
                 noslip_lanes=32 if config.enable_cooperative_noslip else 1,
                 tile_classes=n_tile_classes,
                 above_cap_wave=above_cap_wave,
@@ -223,7 +211,6 @@ class ConstraintSolver:
                 noslip_cooperative=not config.enable_cooperative_noslip,
                 hibernation=not solver._use_hibernation,
                 rcm=not config.sparse_solve,
-                contact_grouping=not (config.sparse_solve or config.enable_cooperative_constraint_kernels),
                 tiled_island_seed=not (config.enable_tiled_island_seed and not config.is_single_island),
                 multiblock_above_cap=not config.enable_multiblock_island_factor,
                 backward=not solver._requires_grad,
@@ -237,15 +224,10 @@ class ConstraintSolver:
             if config.enable_register_tiled_mass
             else None,
         )
-        self.constraint_state.n_equalities.from_numpy(
-            np.full((self._solver.n_envs_,), self._solver.n_equalities, dtype=gs.np_int)
-        )
-
         rigid_solver.changelog.register_arrays(self.data)
         rigid_solver.changelog.register_cleaner(self.reset)
 
         cs = self.constraint_state
-        self.n_equalities = cs.n_equalities
         self.jac = cs.jac
         self.diag = cs.diag
         self.aref = cs.aref
@@ -338,45 +320,25 @@ class ConstraintSolver:
         reset_fn(envs_idx, self.constraint_state, self._solver.rigid_config)
 
     def clear(self, envs_idx=None):
-        """Remove the constraints of the environments 'envs_idx' (None for all of them), their warm start aside."""
+        """Remove the constraint rows of the environments 'envs_idx' (None for all of them), their warm start aside."""
 
         if gs.use_zerocopy:
-            n_rows = qd_to_torch(self.constraint_state.n_rows, copy=False)
-            n_rows_equality = qd_to_torch(self.constraint_state.n_rows_equality, copy=False)
-            n_rows_frictionloss = qd_to_torch(self.constraint_state.n_rows_frictionloss, copy=False)
-            n_rows_cone = qd_to_torch(self.constraint_state.n_rows_cone, copy=False)
-            n_equalities = qd_to_torch(self.constraint_state.n_equalities, copy=False)
-            n_equalities_model = self._solver.n_equalities
-            if isinstance(envs_idx, torch.Tensor) and envs_idx.dtype == torch.bool:
-                n_rows.masked_fill_(envs_idx, 0)
-                n_rows_equality.masked_fill_(envs_idx, 0)
-                n_rows_frictionloss.masked_fill_(envs_idx, 0)
-                n_rows_cone.masked_fill_(envs_idx, 0)
-                n_equalities.masked_fill_(envs_idx, n_equalities_model)
-            elif isinstance(envs_idx, torch.Tensor):
-                n_rows.scatter_(0, envs_idx, 0)
-                n_rows_equality.scatter_(0, envs_idx, 0)
-                n_rows_frictionloss.scatter_(0, envs_idx, 0)
-                n_rows_cone.scatter_(0, envs_idx, 0)
-                n_equalities.scatter_(0, envs_idx, n_equalities_model)
-            else:
-                env_mask = indices_to_mask(envs_idx)
-                assign_indexed_tensor(n_rows, env_mask, 0)
-                assign_indexed_tensor(n_rows_equality, env_mask, 0)
-                assign_indexed_tensor(n_rows_frictionloss, env_mask, 0)
-                assign_indexed_tensor(n_rows_cone, env_mask, 0)
-                assign_indexed_tensor(n_equalities, env_mask, n_equalities_model)
+            envs_mask = indices_to_mask(envs_idx)
+            cs = self.constraint_state
+            for array in (cs.n_rows, cs.n_rows_equality, cs.n_rows_frictionloss, cs.n_rows_cone):
+                view = qd_to_torch(array, transpose=True, copy=False)
+                assign_indexed_tensor(view, envs_mask, 0)
             if gs.backend == gs.metal:
                 torch.mps.synchronize()
             return
 
         if not isinstance(envs_idx, torch.Tensor):
             envs_idx = self._solver.sim.sanitize_envs_idx(envs_idx)
-        if isinstance(envs_idx, torch.Tensor) and envs_idx.dtype == torch.bool:
+        if envs_idx.dtype == torch.bool:
             fn = kernel_masked_constraint_solver_clear
         else:
             fn = kernel_constraint_solver_clear
-        fn(envs_idx, self.constraint_state, self._solver.rigid_info, self._solver.rigid_config)
+        fn(envs_idx, self.constraint_state, self._solver.rigid_config)
 
     def add_equality_constraints(self):
         kernel_add_equality_constraints(
@@ -421,14 +383,13 @@ class ConstraintSolver:
         )
 
     def get_equality_constraints(self, as_tensor: bool = True, to_torch: bool = True):
-        n_eqs = tuple(self.constraint_state.n_equalities.to_numpy())
+        n_dynamic_constraints = qd_to_numpy(self._solver.dyn_info.equalities.n_dynamic_constraints, transpose=True)
+        n_eqs = tuple(self._solver.n_equalities + n_dynamic_constraints)
         n_envs = len(n_eqs)
         n_eqs_max = max(n_eqs)
 
-        if as_tensor:
-            out_size = n_envs * n_eqs_max
-        else:
-            *n_eqs_starts, out_size = np.cumsum(n_eqs)
+        # The equalities of each env fill a slice of the outputs, padded to the largest count for a tensor
+        *n_eqs_starts, out_size = np.cumsum((n_eqs_max,) * n_envs if as_tensor else n_eqs)
 
         if to_torch:
             equalities_type_obj = torch.full((out_size, 3), -1, dtype=gs.tc_int, device=gs.device)
@@ -438,20 +399,22 @@ class ConstraintSolver:
             equalities_force = np.zeros((out_size, 6), dtype=gs.np_float)
 
         if n_eqs_max > 0:
-            kernel_get_equality_constraints(
-                equalities_type_obj,
-                equalities_force,
-                self.constraint_state,
-                self._solver.dyn_info,
-                self._solver.rigid_config,
-                as_tensor,
-            )
+            envs_eq_out_start = torch.tensor((0, *n_eqs_starts), dtype=gs.tc_int, device=gs.device)
+            with untracked_launches():
+                kernel_get_equality_constraints(
+                    envs_eq_out_start,
+                    equalities_type_obj,
+                    equalities_force,
+                    self.constraint_state,
+                    self._solver.dyn_info,
+                    self._solver.rigid_info,
+                    self._solver.rigid_config,
+                )
 
         if as_tensor:
             equalities_type_obj = equalities_type_obj.reshape((n_envs, n_eqs_max, 3))
             eq_type, obj_a, obj_b = (equalities_type_obj[..., i] for i in range(3))
             efc_force = equalities_force.reshape((n_envs, n_eqs_max, 6))
-            values = (eq_type, obj_a, obj_b, equalities_force)
         else:
             if to_torch:
                 envs_equalities_type_obj = torch.split(equalities_type_obj, n_eqs)
@@ -517,8 +480,8 @@ class ConstraintSolver:
                 f"Links {link1_idx} and {link2_idx} are already coupled by a {eq_type.name.lower()} constraint."
             )
         # Checked before any env is written, so a constraint is either added to every selected env or to none.
-        n_equalities = (eq_const_info["type"] >= 0).sum(dim=-1)
-        if (n_equalities[envs_idx] >= self._solver.n_equalities + self._solver._options.max_dynamic_constraints).any():
+        n_dynamic_constraints = qd_to_torch(self._solver.dyn_info.equalities.n_dynamic_constraints, transpose=True)
+        if (n_dynamic_constraints[envs_idx] >= self._solver._options.max_dynamic_constraints).any():
             gs.raise_exception(
                 "No room left for another dynamic constraint. Please increase the value of "
                 f"{type(self._solver).__name__}'s option 'max_dynamic_constraints' "
@@ -539,7 +502,6 @@ class ConstraintSolver:
             anchor_pos,
             eq_data_tail_padded,
             self._solver.dyn_state,
-            self.constraint_state,
             self._solver.dyn_info,
             self._solver.rigid_info,
             self._solver.rigid_config,
@@ -562,14 +524,19 @@ class ConstraintSolver:
     def backward(self):
         """Adjoint solve of the constraint force computation.
 
-        The caller must pre-populate the upstream gradient constraint_state.qacc_grad (see
-        RigidSolver._constraint_force_grad)."""
+        The caller must pre-populate the upstream gradients `constraint_state.qacc_grad` and `dyn_state.dofs.force.grad`
+        (see RigidSolver._constraint_force_grad).
+        """
         if not self._solver._requires_grad:
             gs.raise_exception("Please set `requires_grad` to True in SimOptions to enable differentiable mode.")
 
         # 1. We first need to find a solution to A^T * u = g system.
         backward_constraint_solver.kernel_solve_adjoint_u(
-            self.constraint_state, self._solver.dyn_info, self._solver.rigid_info, self._solver.rigid_config
+            self._solver.dyn_state,
+            self.constraint_state,
+            self._solver.dyn_info,
+            self._solver.rigid_info,
+            self._solver.rigid_config,
         )
 
         # 2. Using the solution u, we can compute the gradients of the input variables.
@@ -581,37 +548,23 @@ class ConstraintSolver:
 # =====================================================================================================================
 
 
+@no_grad
 @qd.kernel(fastcache=True)
 def kernel_get_equality_constraints(
+    envs_eq_out_start: qd.types.ndarray(),
     equalities_type_obj: qd.types.ndarray(),
     equalities_force: qd.types.ndarray(),
     constraint_state: ConstraintState,
     dyn_info: DynInfo,
+    rigid_info: RigidInfo,
     rigid_config: qd.template(),
-    is_padded: qd.template(),
 ):
-    B = constraint_state.n_equalities.shape[0]
-    n_equalities_max = gs.qd_int(0)
-
-    # this is a reduction operation (global max), we have to serialize it
-    # TODO: a good unittest and a better implementation from Quadrants for this kind of reduction
-    qd.loop_config(serialize=True)
-    for i_b in range(B):
-        n_equalities = constraint_state.n_equalities[i_b]
-        if n_equalities > n_equalities_max:
-            n_equalities_max = n_equalities
-
     qd.loop_config(serialize=rigid_config.para_level < gs.PARA_LEVEL.ALL)
-    for i_b in range(B):
+    for i_b in range(envs_eq_out_start.shape[0]):
+        i_eq_out_start = envs_eq_out_start[i_b]
         i_row_start = gs.qd_int(0)
-        i_eq_out_start = gs.qd_int(0)
-        if qd.static(is_padded):
-            i_eq_out_start = i_b * n_equalities_max
-        else:
-            for j_b in range(i_b):
-                i_eq_out_start = i_eq_out_start + constraint_state.n_equalities[j_b]
-
-        for i_eq in range(constraint_state.n_equalities[i_b]):
+        n_equalities = rigid_info.n_equalities[None] + dyn_info.equalities.n_dynamic_constraints[i_b]
+        for i_eq in range(n_equalities):
             i_eq_out = i_eq_out_start + i_eq
 
             equalities_type_obj[i_eq_out, 0] = dyn_info.equalities.eq_type[i_eq, i_b]
@@ -668,18 +621,17 @@ def kernel_masked_constraint_solver_reset(
 
 
 @qd.func
-def func_clear_row_counts_per_env(i_b: int, constraint_state: ConstraintState, rigid_info: RigidInfo):
-    """Reset the row counts and the equality count of env i_b (see kernel_constraint_solver_clear)."""
+def func_clear_row_counts_per_env(i_b: int, constraint_state: ConstraintState):
+    """Reset the row counts of env i_b (see kernel_constraint_solver_clear)."""
     constraint_state.n_rows[i_b] = 0
     constraint_state.n_rows_equality[i_b] = 0
     constraint_state.n_rows_frictionloss[i_b] = 0
     constraint_state.n_rows_cone[i_b] = 0
-    constraint_state.n_equalities[i_b] = rigid_info.n_equalities[None]
 
 
 @qd.kernel(fastcache=True)
 def kernel_constraint_solver_clear(
-    envs_idx: qd.types.ndarray(), constraint_state: ConstraintState, rigid_info: RigidInfo, rigid_config: qd.template()
+    envs_idx: qd.types.ndarray(), constraint_state: ConstraintState, rigid_config: qd.template()
 ):
     """Clear the constraints of the given envs, every row of their Jacobian included (see _func_clear_jac_row)."""
     n_dofs = constraint_state.qacc_ws.shape[0]
@@ -688,7 +640,7 @@ def kernel_constraint_solver_clear(
     qd.loop_config(serialize=rigid_config.para_level < gs.PARA_LEVEL.ALL)
     for i_b_ in range(envs_idx.shape[0]):
         i_b = envs_idx[i_b_]
-        func_clear_row_counts_per_env(i_b, constraint_state, rigid_info)
+        func_clear_row_counts_per_env(i_b, constraint_state)
 
     # One thread per row of an env, consecutive threads following the memory order of the layout so that their writes
     # coalesce (see enable_constraint_env_first)
@@ -704,7 +656,7 @@ def kernel_constraint_solver_clear(
 
 @qd.kernel(fastcache=True)
 def kernel_masked_constraint_solver_clear(
-    envs_mask: qd.types.ndarray(), constraint_state: ConstraintState, rigid_info: RigidInfo, rigid_config: qd.template()
+    envs_mask: qd.types.ndarray(), constraint_state: ConstraintState, rigid_config: qd.template()
 ):
     """Clear the constraints of the envs the mask selects (see kernel_constraint_solver_clear)."""
     n_dofs = constraint_state.qacc_ws.shape[0]
@@ -713,7 +665,7 @@ def kernel_masked_constraint_solver_clear(
     qd.loop_config(serialize=rigid_config.para_level < gs.PARA_LEVEL.ALL)
     for i_b in range(envs_mask.shape[0]):
         if envs_mask[i_b]:
-            func_clear_row_counts_per_env(i_b, constraint_state, rigid_info)
+            func_clear_row_counts_per_env(i_b, constraint_state)
 
     # See kernel_constraint_solver_clear
     qd.loop_config(serialize=rigid_config.para_level < gs.PARA_LEVEL.PARTIAL)
@@ -1580,7 +1532,8 @@ def func_add_equality_constraints(
         constraint_state.n_rows[i_b] = 0
         constraint_state.n_rows_equality[i_b] = 0
 
-        for i_eq in range(constraint_state.n_equalities[i_b]):
+        n_equalities = rigid_info.n_equalities[None] + dyn_info.equalities.n_dynamic_constraints[i_b]
+        for i_eq in range(n_equalities):
             if dyn_info.equalities.eq_type[i_eq, i_b] == gs.EQUALITY_TYPE.JOINT:
                 func_add_joint_equality(i_b, i_eq, dyn_state, constraint_state, dyn_info, rigid_info, rigid_config)
             else:
@@ -1600,7 +1553,7 @@ def kernel_add_equality_constraints(
 
 
 @qd.func
-def _func_sort_contacts_and_build_islands(
+def _func_build_islands(
     dyn_state: DynState,
     collider_state: ColliderState,
     constraint_state: ConstraintState,
@@ -1608,15 +1561,13 @@ def _func_sort_contacts_and_build_islands(
     rigid_info: RigidInfo,
     rigid_config: qd.template(),
 ):
-    """Build the island partition of every env and order its live contacts (see add_inequality_constraints) in one
-    launch.
+    """Build the island partition of every env.
 
-    Where the cooperative kernels run, a block serves each env: the lanes build the partition together
-    (func_build_islands_coop_per_env), then sort together (func_sort_contacts_coop_per_env); elsewhere one thread per
-    env does both. Both ways give the same partition and order. The build comes first: waking a struck sleeper promotes
-    its kept contacts among the live ones, which the sort then orders with the rest. A single-island scene writes its
-    partition outright (func_build_single_island_per_env), off the CPU skyline path and in every env where
-    nothing sleeps.
+    Where the cooperative kernels run, a block serves each env and its lanes build the partition together
+    (func_build_islands_coop_per_env). Elsewhere one thread per env builds it. Both ways give the same partition.
+    Waking a struck sleeper promotes its kept contacts among the live ones (see func_promote_woken_contacts_per_env). A
+    single-island scene writes its partition outright (func_build_single_island_per_env), off the CPU skyline path and
+    in every env where nothing sleeps.
     """
     B = constraint_state.jac.shape[2]
     # Under hibernation the trivial partition serves the envs where nothing sleeps, the full build the others
@@ -1631,7 +1582,7 @@ def _func_sort_contacts_and_build_islands(
             constraint_state.island.factor_worklist_n_islands[i_class] = 0
     if qd.static(rigid_config.enable_cooperative_constraint_kernels):
         BLOCK_DIM = qd.static(32)
-        qd.loop_config(name="sort_contacts_and_build_islands", block_dim=BLOCK_DIM)
+        qd.loop_config(name="build_islands", block_dim=BLOCK_DIM)
         for i_b, tid in qd.ndrange(B, BLOCK_DIM):
             if qd.static(has_trivial_partition):
                 is_partition_trivial = True
@@ -1648,18 +1599,13 @@ def _func_sort_contacts_and_build_islands(
                 func_build_islands_coop_per_env(
                     i_b, tid, dyn_state, collider_state, constraint_state, dyn_info, rigid_info, rigid_config
                 )
-            qd.simt.block.sync()
-            func_sort_contacts_coop_per_env(i_b, tid, dyn_state, collider_state, constraint_state)
-            qd.simt.block.sync()
             if qd.static(not rigid_config.is_single_island):
                 i_island = tid
                 while i_island < constraint_state.island.n_islands[i_b]:
                     func_append_factor_worklist_per_island(i_b, i_island, constraint_state, rigid_config)
                     i_island = i_island + BLOCK_DIM
     else:
-        qd.loop_config(
-            name="sort_contacts_and_build_islands", serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.ALL)
-        )
+        qd.loop_config(name="build_islands", serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.ALL))
         for i_b in range(B):
             if qd.static(has_trivial_partition):
                 is_partition_trivial = True
@@ -1676,13 +1622,6 @@ def _func_sort_contacts_and_build_islands(
                 func_build_islands_per_env(
                     i_b, dyn_state, collider_state, constraint_state, dyn_info, rigid_info, rigid_config
                 )
-            func_sort_contacts_per_env(
-                i_b,
-                collider_state.n_contacts_hibernated[i_b],
-                collider_state.n_contacts[i_b],
-                dyn_state,
-                collider_state,
-            )
             if qd.static(rigid_config.sparse_solve and not has_trivial_partition):
                 func_reorder_island_dofs_per_env(i_b, collider_state, constraint_state, rigid_info)
             if qd.static(rigid_config.enable_tiled_island_seed and not rigid_config.is_single_island):
@@ -1727,15 +1666,11 @@ def func_add_inequality_constraints(
     rigid_info: RigidInfo,
     rigid_config: qd.template(),
 ):
-    # Order the contacts deterministically BEFORE assembling the contact constraints below: the rows of a contact follow
-    # its position i_c_ in contact_sort_idx, so fixing that order here makes both the solve order and get_contacts
-    # deterministic despite the racy atomic_add narrowphase layout. Done here rather than in the collider (which has no
-    # notion of constraints) or in kernel_solve_init (too late, the contacts being consumed just below). The collider's
-    # compacted contact_sort_idx is sorted in place. The island partition of the env rides the same launch (see
-    # _func_sort_contacts_and_build_islands), the row grouping it feeds waiting for the rows, in kernel_solve_init.
-    _func_sort_contacts_and_build_islands(
-        dyn_state, collider_state, constraint_state, dyn_info, rigid_info, rigid_config
-    )
+    # The rows of a contact follow its position i_c_ in contact_sort_idx, which the detection fixed (see
+    # func_clamp_prune_contacts), so the solve order is deterministic despite the racy atomic_add narrowphase layout.
+    # The island partition comes first, since its wake-ups promote the kept contacts of the sleepers among the live
+    # ones. The row grouping it feeds waits for the rows, in kernel_solve_init.
+    _func_build_islands(dyn_state, collider_state, constraint_state, dyn_info, rigid_info, rigid_config)
 
     func_add_frictionloss_constraints(dyn_state, constraint_state, dyn_info, rigid_info, rigid_config)
     if qd.static(rigid_config.enable_collision):
@@ -1940,7 +1875,7 @@ def func_add_dynamic_constraint_rows_per_env(
     )
     EPS = rigid_info.EPS[None]
     i_eq_start = rigid_info.n_equalities[None]
-    i_eq_end = constraint_state.n_equalities[i_b]
+    i_eq_end = i_eq_start + dyn_info.equalities.n_dynamic_constraints[i_b]
     n_chunks = (i_eq_end - i_eq_start + BLOCK_DIM - 1) // BLOCK_DIM
 
     # The number of reserved friction rows sets where they start
@@ -2184,7 +2119,8 @@ def func_add_frictionloss_constraints(
 
         # The dry friction rows of the screw constraints close the block, written by
         # func_add_dynamic_constraint_rows_per_env.
-        for i_eq in range(rigid_info.n_equalities[None], constraint_state.n_equalities[i_b]):
+        i_eq_start = rigid_info.n_equalities[None]
+        for i_eq in range(i_eq_start, i_eq_start + dyn_info.equalities.n_dynamic_constraints[i_b]):
             if dyn_info.equalities.eq_type[i_eq, i_b] == gs.EQUALITY_TYPE.SCREW:
                 if dyn_info.equalities.eq_data[i_eq, i_b][17] > EPS:
                     qd.atomic_add(constraint_state.n_rows[i_b], 1)
@@ -2204,7 +2140,6 @@ def kernel_add_dynamic_constraint(
     anchor_pos: qd.types.ndarray(),
     eq_data_tail: qd.types.ndarray(),
     dyn_state: DynState,
-    constraint_state: ConstraintState,
     dyn_info: DynInfo,
     rigid_info: RigidInfo,
     rigid_config: qd.template(),
@@ -2222,7 +2157,7 @@ def kernel_add_dynamic_constraint(
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.ALL))
     for i_b_ in range(envs_idx.shape[0]):
         i_b = envs_idx[i_b_]
-        i_eq = constraint_state.n_equalities[i_b]
+        i_eq = rigid_info.n_equalities[None] + dyn_info.equalities.n_dynamic_constraints[i_b]
         anchor = gu.qd_transform_by_trans_quat(
             gs.qd_vec3([anchor_pos[i_b_, 0], anchor_pos[i_b_, 1], anchor_pos[i_b_, 2]]),
             dyn_state.links.pos[i_l_anchor, i_b],
@@ -2251,7 +2186,7 @@ def kernel_add_dynamic_constraint(
             [2 * rigid_info.substep_dt[None], 1.0, 0.9, 0.95, 0.001, 0.5, 2.0]
         )
 
-        constraint_state.n_equalities[i_b] = constraint_state.n_equalities[i_b] + 1
+        dyn_info.equalities.n_dynamic_constraints[i_b] = dyn_info.equalities.n_dynamic_constraints[i_b] + 1
 
 
 @qd.kernel(fastcache=True)
@@ -2269,7 +2204,8 @@ def kernel_delete_dynamic_constraint(
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.ALL))
     for i_b_ in range(envs_idx.shape[0]):
         i_b = envs_idx[i_b_]
-        for i_eq in range(rigid_info.n_equalities[None], constraint_state.n_equalities[i_b]):
+        i_eq_start = rigid_info.n_equalities[None]
+        for i_eq in range(i_eq_start, i_eq_start + dyn_info.equalities.n_dynamic_constraints[i_b]):
             i_l1_eq = dyn_info.equalities.eq_obj1id[i_eq, i_b]
             i_l2_eq = dyn_info.equalities.eq_obj2id[i_eq, i_b]
             if dyn_info.equalities.eq_type[i_eq, i_b] == eq_type and (
@@ -2287,16 +2223,16 @@ def kernel_delete_dynamic_constraint(
                             func_wake_up_island(
                                 i_island, i_b, dyn_state, constraint_state, dyn_info, rigid_info, rigid_config
                             )
-                if i_eq < constraint_state.n_equalities[i_b] - 1:
+                i_eq_last = i_eq_start + dyn_info.equalities.n_dynamic_constraints[i_b] - 1
+                if i_eq < i_eq_last:
                     # Swap-remove must move the whole constraint record, not just its type,
                     # otherwise the surviving slot keeps the deleted constraint's links/data.
-                    i_eq_last = constraint_state.n_equalities[i_b] - 1
                     dyn_info.equalities.eq_type[i_eq, i_b] = dyn_info.equalities.eq_type[i_eq_last, i_b]
                     dyn_info.equalities.eq_obj1id[i_eq, i_b] = dyn_info.equalities.eq_obj1id[i_eq_last, i_b]
                     dyn_info.equalities.eq_obj2id[i_eq, i_b] = dyn_info.equalities.eq_obj2id[i_eq_last, i_b]
                     dyn_info.equalities.eq_data[i_eq, i_b] = dyn_info.equalities.eq_data[i_eq_last, i_b]
                     dyn_info.equalities.sol_params[i_eq, i_b] = dyn_info.equalities.sol_params[i_eq_last, i_b]
-                constraint_state.n_equalities[i_b] = constraint_state.n_equalities[i_b] - 1
+                dyn_info.equalities.n_dynamic_constraints[i_b] = dyn_info.equalities.n_dynamic_constraints[i_b] - 1
 
 
 # =====================================================================================================================
@@ -2315,8 +2251,9 @@ def func_compute_envelope_per_island(
     - constraint supports: a constraint couples all DOFs in its support, so its smallest local DOF bounds the others;
     - mass: the kinematic tree (mass_parent_mask) couples a DOF with its ancestors and same-link DOFs.
 
-    The island's DOFs are gathered in ascending global order (dofs_idx), so local order matches global order and the
-    envelope is a valid band. Computed once per step (structural) and reused across Newton iterations.
+    The island's dofs are gathered in island-local order (dofs_idx: post-order per tree on the CPU skyline path,
+    reordered across trees by reverse Cuthill-McKee for multi-tree islands), and the envelope is computed once per step
+    (structural) and reused across Newton iterations.
     """
     n_dofs = constraint_state.island.dof_slices.n_items[i_island, i_b]
     if qd.static(rigid_config.is_single_island):
@@ -2343,15 +2280,15 @@ def func_compute_envelope_per_island(
             if i_d_min_ < constraint_state.island.dofs_envelope_col_start[i_d_start + i_d_, i_b]:
                 constraint_state.island.dofs_envelope_col_start[i_d_start + i_d_, i_b] = i_d_min_
 
-    # Mass coupling: the smallest dof the mass matrix couples to each dof is a property of the kinematic tree
-    # (dofs_mass_envelope_start), and it lies in the same island, so its local position bounds the envelope directly.
+    # Mass coupling: the earliest dof the mass matrix couples to each dof in the active tree ordering is a property of
+    # the kinematic tree (dofs_mass_envelope_start), and it lies in the same island, so its local position bounds the
+    # envelope directly.
     for i_d_ in range(n_dofs):
         i_d = constraint_state.island.dofs_idx[i_d_start + i_d_, i_b]
         j_d = rigid_info.dofs_mass_envelope_start[i_d]
-        if j_d < i_d:
-            j_d_ = constraint_state.island.dofs_slot_idx[j_d, i_b]
-            if j_d_ < constraint_state.island.dofs_envelope_col_start[i_d_start + i_d_, i_b]:
-                constraint_state.island.dofs_envelope_col_start[i_d_start + i_d_, i_b] = j_d_
+        j_d_ = constraint_state.island.dofs_slot_idx[j_d, i_b]
+        if j_d_ < constraint_state.island.dofs_envelope_col_start[i_d_start + i_d_, i_b]:
+            constraint_state.island.dofs_envelope_col_start[i_d_start + i_d_, i_b] = j_d_
 
     # Transpose the envelope into per-column heights: dofs_envelope_row_last holds the last row whose envelope reaches
     # column i_d_. The column-oriented sweeps (rank-1 update, direct factor, backward substitution) iterate the rows
@@ -2811,12 +2748,13 @@ def func_hessian_direct_per_island(
                         contrib = contrib * constraint_state.nt_jacobi[i_d2, i_b]
                     constraint_state.nt_H[i_b, i_d, j_d] = constraint_state.nt_H[i_b, i_d, j_d] + contrib
         i_row_ = i_row_ + n_rows_block
-    # H += M over the island's dofs, bounded by each dof's mass block (dofs_mass_block_start, mapped to local through
-    # dofs_slot_idx): the mass couples no dofs across blocks, and a block lies within the envelope.
+    # H += M over the island's dofs, bounded by each dof's mass envelope (dofs_mass_envelope_start, mapped to local
+    # through dofs_slot_idx): the mass couples no dofs across blocks, and in leaves-to-root (post-order) sequence on
+    # the CPU skyline path every slot in [j_d_start, i_d_] is a structural nonzero of M.
     for i_d_ in range(n_dofs):
         i_d = constraint_state.island.dofs_idx[i_d_start + i_d_, i_b]
-        i_d_block_start = rigid_info.dofs_mass_block_start[i_d]
-        j_d_start = constraint_state.island.dofs_slot_idx[i_d_block_start, i_b]
+        j_d_mass = rigid_info.dofs_mass_envelope_start[i_d]
+        j_d_start = constraint_state.island.dofs_slot_idx[j_d_mass, i_b]
         for j_d_ in range(j_d_start, i_d_ + 1):
             j_d = constraint_state.island.dofs_idx[i_d_start + j_d_, i_b]
             mass = rigid_info.mass_mat[i_d, j_d, i_b]
@@ -4509,27 +4447,51 @@ def func_hessian_and_cholesky_factor_incremental_per_env(
     elif qd.static(rigid_config.is_single_island):
         # The env's one island maintains its factor as the whole env, through the changed-row list, the dense block
         # taking a dof count the compiler knows. A shifted factor rebuilds from the unshifted Hessian once anything
-        # changes so stale diagonal damping cannot persist across iterations.
+        # changes so stale diagonal damping cannot persist across iterations. On CPU, a direct refactor also replaces
+        # the rank-1 sweeps once their O(n_rank1 * n_dofs^2) cost exceeds the O(n_dofs^3) factorization.
         func_build_changed_row_list_per_env(i_b, constraint_state)
-        is_degenerated = (
-            constraint_state.island.is_factor_shifted[0, i_b] != 0 and constraint_state.n_incr_changed[i_b] > 0
-        )
+        n_changed = constraint_state.n_incr_changed[i_b]
+        n_cone_passes = 0
+        n_rank1 = n_changed
         if qd.static(rigid_config.enable_elliptic_friction):
-            if constraint_state.island.is_factor_shifted[0, i_b] != 0:
-                is_degenerated = True
-        if not is_degenerated:
-            is_degenerated = func_hessian_and_cholesky_factor_incremental_dense_per_env(
-                i_b, constraint_state, rigid_info, rigid_config
-            )
-        # The active-set update above maintains the per-row J^T D J of the flipped rows; the coupled middle-zone cone
-        # block varies with the residual each iteration, so it rides the same factor via its block update here. Only
-        # the CPU backend reaches this incremental path for elliptic (a GPU scalar factor rebuilt above).
-        if qd.static(rigid_config.enable_elliptic_friction):
-            if not is_degenerated:
-                if func_cone_rank_update_per_env(i_b, constraint_state, rigid_info, rigid_config):
+            CONE_DIM = qd.static(rigid_config.rows_per_contact)
+            nef = constraint_state.n_rows_equality[i_b] + constraint_state.n_rows_frictionloss[i_b]
+            n_cones = constraint_state.n_rows_cone[i_b] // CONE_DIM
+            for i_cone in range(n_cones):
+                if _func_cone_head_is_middle(nef + i_cone * CONE_DIM, i_b, nef, constraint_state, rigid_config):
+                    n_cone_passes = n_cone_passes + 1
+            n_rank1 = n_rank1 + 2 * CONE_DIM * n_cone_passes
+        if n_rank1 > 0:
+            n_dofs = constraint_state.nt_H.shape[1]
+            is_degenerated = constraint_state.island.is_factor_shifted[0, i_b] != 0
+            if qd.static(rigid_config.backend == gs.cpu):
+                # Without cone-free Hessian reuse, a direct refactor also reassembles J^T D J over the active rows
+                # (sum_active_tri), so compare n_rank1 * sum_span against 2 * sum_span_sq + sum_active_tri on the dense
+                # lower triangle (see func_factor_incremental_or_direct_per_island).
+                sum_active_tri = gs.qd_float(0.0)
+                for i_row in range(constraint_state.n_rows[i_b]):
+                    if constraint_state.is_active[i_row, i_b]:
+                        n_dofs_row = gs.qd_float(constraint_state.jac_n_dofs[i_row, i_b])
+                        sum_active_tri = sum_active_tri + 0.5 * n_dofs_row * (n_dofs_row + 1.0)
+                n_dofs_f = gs.qd_float(n_dofs)
+                sum_span = 0.5 * n_dofs_f * (n_dofs_f - 1.0)
+                sum_span_sq = n_dofs_f * (n_dofs_f - 1.0) * (2.0 * n_dofs_f - 1.0) / 6.0
+                if gs.qd_float(n_rank1) * sum_span > 2.0 * sum_span_sq + sum_active_tri:
                     is_degenerated = True
-        if is_degenerated:
-            func_hessian_and_cholesky_factor_direct_per_island(i_b, 0, constraint_state, rigid_info, rigid_config)
+            if not is_degenerated:
+                if n_changed > 0:
+                    is_degenerated = func_hessian_and_cholesky_factor_incremental_dense_per_env(
+                        i_b, constraint_state, rigid_info, rigid_config
+                    )
+            # The active-set update above maintains the per-row J^T D J of the flipped rows; the coupled middle-zone
+            # cone block varies with the residual each iteration, so it rides the same factor via its block update
+            # here. Only the CPU backend reaches this incremental path for elliptic (a GPU scalar factor rebuilt above).
+            if qd.static(rigid_config.enable_elliptic_friction):
+                if not is_degenerated and n_cone_passes > 0:
+                    if func_cone_rank_update_per_env(i_b, constraint_state, rigid_info, rigid_config):
+                        is_degenerated = True
+            if is_degenerated:
+                func_hessian_and_cholesky_factor_direct_per_island(i_b, 0, constraint_state, rigid_info, rigid_config)
     else:
         # Each island still iterating maintains its own factor by the fused rank-1 updates of its flipped rows over its
         # dof list, then of its middle-zone cone blocks, refactored directly where a downdate went indefinite or where
@@ -6254,13 +6216,7 @@ def func_update_contact_force(
     rigid_info: RigidInfo,
     rigid_config: qd.template(),
 ):
-    B = dyn_state.links.contact_force.shape[1]
-
-    qd.loop_config(serialize=rigid_config.para_level < gs.PARA_LEVEL.PARTIAL)
-    for i_l, i_b in qd.ndrange(
-        *dyn_state.links.contact_force.shape, axes=qd.static(eoa(dyn_state.links.contact_force))
-    ):
-        dyn_state.links.contact_force[i_l, i_b] = qd.Vector.zero(gs.qd_float, 3)
+    B = collider_state.n_contacts.shape[0]
 
     # A kept contact of a sleeper (see n_contacts_hibernated in collider/data.py) has no row and keeps the force of the
     # last solve it took part in, so a resting sleeper keeps reporting the support force it is at rest under. Each awake
@@ -6292,13 +6248,11 @@ def func_update_contact_force(
                 if qd.static(rigid_config.enable_torsional_friction):
                     collider_state.contact_data.torque[i_c, i_b] = torque
 
-    qd.loop_config(serialize=rigid_config.para_level < gs.PARA_LEVEL.ALL)
-    for i_b in range(B):
-        func_add_contacts_force_to_links_per_env(i_b, dyn_state, collider_state)
-
-        # The settled islands fall asleep here, once the solve has written the forces their contacts and dofs keep
-        # reporting for as long as they sleep, and before the integration skips their dofs.
-        if qd.static(rigid_config.use_hibernation):
+    # The settled islands fall asleep here, once the solve has written the forces their contacts and dofs keep reporting
+    # for as long as they sleep, and before the integration skips their dofs.
+    if qd.static(rigid_config.use_hibernation):
+        qd.loop_config(serialize=rigid_config.para_level < gs.PARA_LEVEL.ALL)
+        for i_b in range(B):
             for i_island in range(constraint_state.island.n_islands[i_b]):
                 func_hibernate_island_if_settled(
                     i_island, i_b, dyn_state, constraint_state, dyn_info, rigid_info, rigid_config

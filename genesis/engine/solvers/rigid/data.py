@@ -44,6 +44,8 @@ DYNAMICS = "dynamics"
 LEVEL_SWEEP = "level_sweep"
 # The scratch of the register-tiled mass factor (see mass_mat_tiled_scratch)
 TILED_MASS = "tiled_mass"
+# The post-order dof permutation of the CPU sparse skyline path (see dofs_postorder_idx)
+SPARSE_SOLVE = "sparse_solve"
 # The buffers of the backward pass of the dynamics and of the constraint solve
 BACKWARD = "backward"
 
@@ -112,6 +114,10 @@ class RigidInfo(Data, kind=DataKind.CONSTANT):
     dofs_mass_block_start: qd.Tensor = field(int, shape=(DOFS,), labels=DYNAMICS)
     dofs_mass_block_end: qd.Tensor = field(int, shape=(DOFS,), labels=DYNAMICS)
     dofs_mass_envelope_start: qd.Tensor = field(int, shape=(DOFS,), labels=DYNAMICS)
+    # Leaves-to-root (post-order) permutation of each tree's dofs, packed in each tree's contiguous dof slice
+    # [trees_dof_start[i_t], trees_dof_start[i_t] + trees_n_dofs[i_t]). Eliminating leaves before their ancestors keeps
+    # inter-branch mass and constraint fill-in out of the CPU skyline factor (see func_build_islands_per_env).
+    dofs_postorder_idx: qd.Tensor = field(int, shape=(DOFS,), labels=SPARSE_SOLVE)
     # Mass parent of each dof within its mass block, -1 for none: the previous dof of its link, else the last dof of
     # its nearest ancestor link holding one.
     dofs_mass_parent_idx: qd.Tensor = field(int, shape=(DOFS,), labels=DYNAMICS)
@@ -169,9 +175,6 @@ EDGES = Size("edges")
 FREE_VERTS = Size("free_verts")
 FIXED_VERTS = Size("fixed_verts")
 EQUALITIES = Size("equalities")
-DOFS_INFO_ENVS = Size("dofs_info_envs")
-LINKS_INFO_ENVS = Size("links_info_envs")
-JOINTS_INFO_ENVS = Size("joints_info_envs")
 # The backward slots of a link, one per joint plus the link itself
 LINK_BW_SLOTS = Size("link_bw_slots")
 
@@ -179,7 +182,7 @@ LINK_BW_SLOTS = Size("link_bw_slots")
 MIDPOINT = "midpoint"
 
 
-class DofsInfo(Data, kind=DataKind.INFO, shape=(DOFS, DOFS_INFO_ENVS)):
+class DofsInfo(Data, kind=DataKind.INFO, shape=(DOFS, ENVS)):
     """The model parameters of each dof of the rigid solver, per environment where the options batch them."""
 
     stiffness: qd.Tensor = field(float)
@@ -230,7 +233,7 @@ class DofsState(Data, kind=DataKind.DERIVED, shape=(DOFS, ENVS)):
     is_hibernated: qd.Tensor = field(int, kind=DataKind.STATE, invalidated_by=())
 
 
-class LinksInfo(Data, kind=DataKind.INFO, shape=(LINKS, LINKS_INFO_ENVS)):
+class LinksInfo(Data, kind=DataKind.INFO, shape=(LINKS, ENVS)):
     """The model parameters of each link, per environment where batched: tree, ranges, pose and inertia."""
 
     parent_idx: qd.Tensor = field(int, kind=DataKind.CONSTANT)
@@ -310,7 +313,6 @@ class LinksState(Data, kind=DataKind.DERIVED, shape=(LINKS, ENVS)):
     # The wrench the other solvers apply the links during a substep, which the next substep consumes
     cfrc_external_ang: qd.Tensor = field((float, 3), kind=DataKind.STATE, grad=True)
     cfrc_external_vel: qd.Tensor = field((float, 3), kind=DataKind.STATE, grad=True)
-    contact_force: qd.Tensor = field((float, 3), grad=True, labels=DYNAMICS)
     # Hibernation: is_hibernated flags a sleeping link, n_settled_steps counts the consecutive substeps an awake link
     # has spent below the hibernation speed tolerance, up to hibernation_min_steps (see func_count_settled_step), zero
     # again the step it exceeds the tolerance or wakes.
@@ -324,7 +326,7 @@ class LinksState(Data, kind=DataKind.DERIVED, shape=(LINKS, ENVS)):
     cfrc_external_sums: ExactSums = field(opt_in=True, kind=DataKind.STATE, labels=DYNAMICS)
 
 
-class JointsInfo(Data, kind=DataKind.INFO, shape=(JOINTS, JOINTS_INFO_ENVS)):
+class JointsInfo(Data, kind=DataKind.INFO, shape=(JOINTS, ENVS)):
     """The model parameters of each joint, per environment where batched: type, ranges, position, solver."""
 
     type: qd.Tensor = field(int, kind=DataKind.CONSTANT)
@@ -427,6 +429,9 @@ class EqualitiesInfo(Data, kind=DataKind.INFO, shape=(EQUALITIES, ENVS)):
     eq_data: qd.Tensor = field((float, 18))
     eq_type: qd.Tensor = field(int)
     sol_params: qd.Tensor = field((float, 7))
+    # The dynamic equality constraints added since the build in each environment, which follow those of the scene
+    # (see n_equalities in RigidInfo)
+    n_dynamic_constraints: qd.Tensor = field(int, shape=(ENVS,))
 
 
 class EntitiesInfo(Data, kind=DataKind.INFO, shape=(ENTITIES,)):
@@ -633,12 +638,15 @@ class RigidData(Data):
             fixed_roots=solver.n_fixed_roots_,
             trees=solver.n_trees_,
             entities=solver.n_entities_,
-            dofs_info_envs=solver.n_envs_ if options.batch_dofs_info else (),
-            links_info_envs=solver.n_envs_ if options.batch_links_info else (),
-            joints_info_envs=solver.n_envs_ if options.batch_joints_info else (),
             link_bw_slots=max([link.n_joints for link in solver.links], default=0) + 1 if solver._requires_grad else 1,
             entity_dofs=max_entity_dofs,
         )
+        if not options.batch_dofs_info:
+            sizes[RigidData.dyn_info.dofs] = dict(envs=())
+        if not options.batch_links_info:
+            sizes[RigidData.dyn_info.links] = dict(envs=())
+        if not options.batch_joints_info:
+            sizes[RigidData.dyn_info.joints] = dict(envs=())
         values = dict(EPS=gs.EPS)
         if is_dynamic:
             sizes.update(
@@ -679,6 +687,7 @@ class RigidData(Data):
                 dynamics=kinematic_only,
                 level_sweep=not (is_dynamic and config.enable_level_sweep),
                 tiled_mass=not (is_dynamic and config.enable_register_tiled_mass),
+                sparse_solve=not (is_dynamic and config.sparse_solve),
                 midpoint=not (is_dynamic and config.integrator != gs.integrator.Euler),
                 backward=not solver._requires_grad,
                 kinematics=max_entity_dofs == 0,
