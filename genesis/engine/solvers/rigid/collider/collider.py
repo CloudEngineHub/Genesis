@@ -90,6 +90,23 @@ class Collider:
         self._prune_max_contacts_per_link_pair = 32
         self._prune_max_contacts_floor = 512
 
+        if self._solver._enable_collision:
+            # Non-convex collision detection tells the inside from the outside of the solids a mesh bounds
+            checked_hashes: set[str] = set()
+            for geom in self._solver.geoms:
+                if geom.type == gs.GEOM_TYPE.MESH and not geom.is_convex:
+                    mesh = geom.mesh
+                    if mesh.tmesh_hash in checked_hashes:
+                        continue
+                    checked_hashes.add(mesh.tmesh_hash)
+                    defect = mu.get_solid_surface_defect(mesh.verts.view(np.ndarray), mesh.faces.view(np.ndarray))
+                    if defect is not None:
+                        mesh_descr = f" ({mesh.metadata['mesh_path']})" if "mesh_path" in mesh.metadata else ""
+                        gs.raise_exception(
+                            f"The non-convex collision mesh{mesh_descr} is not the surface of solids: {defect}. Enable "
+                            "'watertighten' on the morph to repair it, or fix the asset."
+                        )
+
         self._init_config()
         self._is_split_narrowphase = gs.backend != gs.cpu and not self._solver._requires_grad
 
@@ -681,8 +698,8 @@ class Collider:
                             )
                     _, _, bvh_a = geoms_inflated_meshes[i_ga]
                     _, _, bvh_b = geoms_inflated_meshes[i_gb]
-                    aabb_min_a, aabb_max_a = bvh_a.nodes_lower[-1], bvh_a.nodes_upper[-1]
-                    aabb_min_b, aabb_max_b = bvh_b.nodes_lower[-1], bvh_b.nodes_upper[-1]
+                    aabb_min_a, aabb_max_a = bvh_a.bvh.lower[0], bvh_a.bvh.upper[0]
+                    aabb_min_b, aabb_max_b = bvh_b.bvh.lower[0], bvh_b.bvh.upper[0]
                     if (aabb_max_a < aabb_min_b).any() or (aabb_max_b < aabb_min_a).any():
                         continue
                     # Dual-BVH triangle-triangle intersection, followed by an exact winding-number check on one vertex
@@ -695,7 +712,7 @@ class Collider:
                                 continue
                             verts_src, faces_src, bvh_src = geoms_inflated_meshes[i_g_src]
                             verts_dst, faces_dst, bvh_dst = geoms_inflated_meshes[i_g_dst]
-                            aabb_min_dst, aabb_max_dst = bvh_dst.nodes_lower[-1], bvh_dst.nodes_upper[-1]
+                            aabb_min_dst, aabb_max_dst = bvh_dst.bvh.lower[0], bvh_dst.bvh.upper[0]
                             if i_g_src not in geoms_shells_verts:
                                 n_shells, faces_shell_idx = igl.facet_components(faces_src)
                                 if n_shells == 1:
@@ -706,7 +723,7 @@ class Collider:
                                     geoms_shells_verts[i_g_src] = verts_src[faces_src[shells_face_idx, 0]]
                             shells_verts = geoms_shells_verts[i_g_src]
                             if len(shells_verts) == 1:
-                                aabb_min_src, aabb_max_src = bvh_src.nodes_lower[-1], bvh_src.nodes_upper[-1]
+                                aabb_min_src, aabb_max_src = bvh_src.bvh.lower[0], bvh_src.bvh.upper[0]
                                 if not ((aabb_min_src >= aabb_min_dst).all() and (aabb_max_src <= aabb_max_dst).all()):
                                     continue
                             else:
