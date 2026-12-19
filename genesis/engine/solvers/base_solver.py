@@ -157,19 +157,20 @@ class ErrnoMixin:
     _error_reports: dict[int, Callable[[], str]] = {}
     _errno_async: _AsyncErrno | None = None
 
-    def register_errors(self, errno: qd.Tensor, reports: dict[int, Callable[[], str]]) -> None:
+    def register_errors(self, errno: qd.Tensor | None, reports: dict[int, Callable[[], str]]) -> None:
         """
         Declare the error flags the kernels of the component write per env, one bit per error, and the report of each.
 
         `errno` is a sticky `DataKind.STATE` array of the component (kernels bitwise-OR into it, and checkpoints save
-        and restore it directly). 'check_errno' raises the message returned by the report of the first flagged error, in
+        and restore it directly), or `None` when the component is unused and has no flags so its `reports` are not
+        registered. 'check_errno' raises the message returned by the report of the first flagged error, in
         the order of `reports`. A report runs when its error raises, so that its message can name what the flags alone
         cannot tell apart, such as the environment past a capacity. The flags of the backward pass come after those of
         `reports`, as 'StepOperation.backward' sets them.
         """
         # Each error owns its bit, those of the backward pass included
         assert not reports.keys() & self._error_reports.keys(), f"{type(self).__name__} reuses a reserved error bit."
-        if not errno.shape:
+        if errno is None:
             return
         self._errno = errno
         self._error_reports = {**reports, **self._error_reports}
@@ -328,8 +329,7 @@ class CheckpointMixin:
         kinds = frozenset((DataKind.STATE,)) if boundary_only else CHECKPOINT_KINDS
         if boundary_only:
             if self._boundary_items is None:
-                # The gradients ('iter_data' names each one after its array) and the placeholders of the features
-                # switched off (see 'ArrayItem') hold nothing a replay reads
+                # The gradients ('iter_data' names each one after its array) hold nothing a replay reads
                 self._boundary_items = BoundaryItems(
                     items=[], items_viewed=[], views=[], items_copied=[], grads=[], items_grad_copied=[]
                 )
@@ -338,8 +338,7 @@ class CheckpointMixin:
                     if isinstance(item, ConfigItem) or item.kind != DataKind.STATE:
                         continue
                     if isinstance(item, ArrayItem):
-                        is_placeholder = not isinstance(item.array, torch.Tensor) and not item.array.shape
-                        if item.name in grad_names or is_placeholder:
+                        if item.name in grad_names:
                             continue
                         if not isinstance(item.array, torch.Tensor) and item.array.has_grad():
                             grad_names.add(f"{item.name}.grad")
@@ -359,6 +358,9 @@ class CheckpointMixin:
                         self._boundary_items.items_copied.append(item)
                         continue
                     if isinstance(item.array, torch.Tensor):
+                        if item.array.device != gs.device:
+                            self._boundary_items.items_copied.append(item)
+                            continue
                         view = item.array
                     else:
                         try:
@@ -426,13 +428,15 @@ class CheckpointMixin:
             # in this process, which spares checking them against the scene
             items_mask = {}
             if envs_idx is not None:
-                # The saved arrays are written back whole through a mask of the selected environments, which spares
-                # reading their count back from the device (see 'assign_indexed_tensor').
+                # The saved arrays are written back whole through a mask of the selected environments along each
+                # array's environment axis, which spares reading their count back from the device.
                 envs_mask = torch.zeros((self.n_envs_,), dtype=torch.bool, device=gs.device)
                 assign_indexed_tensor(envs_mask, indices_to_mask(envs_idx), value=True)
                 for item in self._boundary_items.items:
-                    if isinstance(item, ArrayItem):
-                        items_mask[item.name] = (*[slice(None)] * (len(item.array.shape) - 1), envs_mask)
+                    if isinstance(item, ArrayItem) and item.envs_axis is not None:
+                        mask = [slice(None)] * len(item.array.shape)
+                        mask[item.envs_axis] = envs_mask
+                        items_mask[item.name] = tuple(mask)
             if self._boundary_items.views:
                 # The writes wait for the last kernel to be done with the arrays (see qd_to_torch)
                 if gs.backend == gs.metal:
@@ -442,13 +446,17 @@ class CheckpointMixin:
                     torch._foreach_copy_(self._boundary_items.views, values)
                 else:
                     for item, view, value in zip(self._boundary_items.items_viewed, self._boundary_items.views, values):
-                        assign_indexed_tensor(view, items_mask[item.name], value)
+                        if item.name in items_mask:
+                            assign_indexed_tensor(view, items_mask[item.name], value)
             items = self._boundary_items.items_copied
+            if envs_idx is not None:
+                # Non-batched scalars and tensors shared across all environments stay untouched on partial-env restore.
+                items = [item for item in items if isinstance(item, ArrayItem) and item.envs_axis is not None]
             arrays = {item.name: checkpoint.arrays[item.name] for item in items}
             if envs_idx is not None:
                 # The arrays without a view are written whole, their other environments as they stand
                 for item in items:
-                    if isinstance(item, ArrayItem):
+                    if isinstance(item, ArrayItem) and item.name in items_mask:
                         array = data_to_array(item.array, to_torch=True, copy=True)
                         assign_indexed_tensor(array, items_mask[item.name], arrays[item.name])
                         arrays[item.name] = array

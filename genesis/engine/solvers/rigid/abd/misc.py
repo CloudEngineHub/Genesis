@@ -274,6 +274,11 @@ def func_hibernate_link(
     dyn_state.links.is_hibernated[i_l, i_b] = True
     dyn_state.links.cd_vel[i_l, i_b] = qd.Vector.zero(gs.qd_float, 3)
     dyn_state.links.cd_ang[i_l, i_b] = qd.Vector.zero(gs.qd_float, 3)
+    dyn_state.links.cacc_ang[i_l, i_b] = qd.Vector.zero(gs.qd_float, 3)
+    dyn_state.links.acc_lin[i_l, i_b] = qd.Vector.zero(gs.qd_float, 3)
+    if qd.static(dyn_state.links.acc_quat is not None):
+        dyn_state.links.acc_cd_ang[i_l, i_b] = qd.Vector.zero(gs.qd_float, 3)
+        dyn_state.links.acc_quat[i_l, i_b] = dyn_state.links.quat[i_l, i_b]
 
     for i_d in range(dyn_info.links.dof_start[I_l], dyn_info.links.dof_end[I_l]):
         dyn_state.dofs.is_hibernated[i_d, i_b] = True
@@ -349,6 +354,7 @@ def kernel_init_dof_fields(
     dofs_motion_ang: qd.types.ndarray(),
     dofs_motion_vel: qd.types.ndarray(),
     dofs_limit: qd.types.ndarray(),
+    dofs_vel_limit: qd.types.ndarray(),
     dofs_invweight: qd.types.ndarray(),
     dofs_stiffness: qd.types.ndarray(),
     dofs_damping: qd.types.ndarray(),
@@ -383,6 +389,7 @@ def kernel_init_dof_fields(
             dyn_info.dofs.limit[I_d][i] = dofs_limit[i_d, i]
             dyn_info.dofs.force_range[I_d][i] = dofs_force_range[i_d, i]
 
+        dyn_info.dofs.vel_limit[I_d] = dofs_vel_limit[i_d]
         dyn_info.dofs.armature[I_d] = dofs_armature[i_d]
         dyn_info.dofs.invweight[I_d] = dofs_invweight[i_d]
         dyn_info.dofs.stiffness[I_d] = dofs_stiffness[i_d]
@@ -737,7 +744,6 @@ def kernel_init_geom_fields(
     geoms_coup_friction: qd.types.ndarray(),
     geoms_coup_restitution: qd.types.ndarray(),
     geoms_is_fixed: qd.types.ndarray(),
-    geoms_is_hollow: qd.types.ndarray(),
     dyn_state: DynState,
     dyn_info: DynInfo,
     rigid_info: RigidInfo,
@@ -777,7 +783,6 @@ def kernel_init_geom_fields(
         dyn_info.geoms.friction_rolling[i_g] = geoms_friction_rolling[i_g]
 
         dyn_info.geoms.is_convex[i_g] = geoms_is_convex[i_g]
-        dyn_info.geoms.is_hollow[i_g] = geoms_is_hollow[i_g]
         dyn_info.geoms.needs_coup[i_g] = geoms_needs_coup[i_g]
         dyn_info.geoms.contype[i_g] = geoms_contype[i_g]
         dyn_info.geoms.conaffinity[i_g] = geoms_conaffinity[i_g]
@@ -972,7 +977,7 @@ def func_add_external_wrench(
     Apply a force at a point of a rigid link and a couple, their reaction on another solver.
 
     With `is_exact`, the force and its torque add to the exact sums of the link, whatever the order of the terms, which
-    kernel_flush_external_wrenches adds to the link before the next substep reads it (see LinksState). Otherwise, they
+    kernel_flush_external_wrenches adds to the link at the end of the substep (see LinksState). Otherwise, they
     add to the external wrench of the link directly, which the variant of a kernel that autodiff reverses requires, since
     the reversal reads the adjoint of the external wrench of the link and not that of its sums.
     """

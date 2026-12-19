@@ -1,9 +1,11 @@
 from contextlib import nullcontext
 from copy import deepcopy
+from itertools import product
 
 import numpy as np
 import pytest
 import torch
+import trimesh
 
 import genesis as gs
 import genesis.utils.geom as gu
@@ -381,7 +383,19 @@ def test_contact_api(n_envs, show_viewer):
         show_viewer=show_viewer,
         show_FPS=False,
     )
-    scene.add_entity(gs.morphs.Plane())
+    plane = scene.add_entity(gs.morphs.Plane())
+    sub_boxes = []
+    for sx, sy in product((-1, 0, 1), repeat=2):
+        mesh = trimesh.creation.box(extents=(0.1, 0.1, 0.1))
+        mesh.apply_translation((0.1 * sx, 0.1 * sy, 0.0))
+        sub_boxes.append(mesh)
+    # Kept above the plane while the robot settles, then placed onto it to trigger link-pair pruning before the robot.
+    compound = scene.add_entity(
+        gs.morphs.MeshSet(
+            files=sub_boxes,
+            pos=(-5.0, 0.0, 5.0),
+        ),
+    )
     robot = scene.add_entity(
         gs.morphs.URDF(
             file="urdf/go2/urdf/go2.urdf",
@@ -392,8 +406,8 @@ def test_contact_api(n_envs, show_viewer):
 
     # Start each environment at a distinct pose above the ground so contact counts differ across envs.
     rng = np.random.default_rng(0)
-    dofs_limit = qd_to_numpy(solver.dyn_info.dofs.limit, transpose=True)
-    dof_bounds = np.broadcast_to(dofs_limit, (max(n_envs, 1), solver.n_dofs, 2)).copy()
+    dofs_limit = qd_to_numpy(solver.dyn_info.dofs.limit, transpose=True)[robot.dof_start : robot.dof_end]
+    dof_bounds = np.broadcast_to(dofs_limit, (max(n_envs, 1), robot.n_dofs, 2)).copy()
     dof_bounds[..., :2, :] = (-1.0, 1.0)
     dof_bounds[..., 2, :] = (0.7, 1.0)
     dof_bounds[..., 3:6, :] = (-np.pi / 2, np.pi / 2)
@@ -468,6 +482,8 @@ def test_contact_api(n_envs, show_viewer):
             robot.get_contacts,
             solver.get_links_net_contact_force,
             robot.get_links_net_contact_force,
+            solver.detect_collision,
+            robot.detect_collision,
         ):
             with pytest.raises(gs.GenesisException):
                 getter(envs_idx=0)
@@ -579,6 +595,89 @@ def test_contact_api(n_envs, show_viewer):
             assert value.shape[1] == n_contacts_12_max
             assert_equal(value, robot_contacts_trimmed[key][1:, :n_contacts_12_max])
 
+    # Place the compound body onto the plane so its 36 raw contacts prune down to 4 corners and push the robot's
+    # contacts past the compacted n_contacts prefix in contact_data; detect_collision must return all live pairs.
+    compound.set_pos((-5.0, 0.0, 0.05 - 0.002))
+    with pytest.raises(gs.GenesisException):
+        robot.detect_collision(with_entity=robot, exclude_self_contact=True)
+
+    for is_padded in (True, False):
+        with no_cuda_sync() if is_padded else nullcontext():
+            solver_pairs = solver.detect_collision(is_padded=is_padded)
+        contacts = solver.collider.get_contacts(is_padded=is_padded)
+        assert_equal(solver_pairs, torch.stack((contacts["geom_a"], contacts["geom_b"]), dim=-1))
+
+        for kwargs in (
+            {},
+            {"with_entity": plane},
+            {"with_entity": compound},
+            {"with_entity": robot},
+            {"exclude_self_contact": True},
+        ):
+            with no_cuda_sync() if is_padded else nullcontext():
+                pairs = robot.detect_collision(**kwargs, is_padded=is_padded)
+            entity_contacts = robot.get_contacts(**kwargs, is_padded=is_padded)
+            expected = torch.stack((entity_contacts["geom_a"], entity_contacts["geom_b"]), dim=-1)
+            if n_envs > 0 or is_padded:
+                expected = expected.masked_fill(~entity_contacts["valid_mask"][..., None], -1)
+            assert_equal(pairs, expected)
+            if kwargs in ({}, {"with_entity": plane}):
+                assert (pairs[..., 0] >= 0).any()
+            elif kwargs == {"with_entity": compound}:
+                assert not (pairs[..., 0] >= 0).any()
+
+    # Step once so every environment has fresh solved forces, then verify partial detection, force_update, force
+    # preservation in untouched environments, and zero device synchronization in padded mode.
+    scene.step()
+    forces_after_step = solver.collider.get_contacts(is_padded=True)["force"].clone()
+    net_force_after_step = solver.get_links_net_contact_force(copy=True)
+
+    if n_envs > 0:
+        env_0 = torch.tensor([0], dtype=gs.tc_int, device=gs.device)
+        compound.set_pos((-5.0, 0.0, 5.0), envs_idx=env_0)
+        with no_cuda_sync():
+            pairs_0 = solver.detect_collision(envs_idx=env_0, is_padded=True)
+            contacts_all = solver.collider.get_contacts(is_padded=True)
+        pairs_all = torch.stack((contacts_all["geom_a"], contacts_all["geom_b"]), dim=-1)
+        assert_equal(pairs_0[0], pairs_all[0])
+        is_compound_all = (pairs_all >= compound.geom_start) & (pairs_all < compound.geom_end)
+        assert not is_compound_all[0].any() and is_compound_all[1:].any()
+        assert contacts_all["force"] is None
+        assert_equal(solver.collider.get_contacts(is_padded=True, envs_idx=[1, 2])["force"], forces_after_step[1:])
+        assert_equal(solver.get_links_net_contact_force(envs_idx=[1, 2]), net_force_after_step[1:])
+
+        # Partial force_update detects only the selected env, leaving other stale envs None and fresh forces intact.
+        compound.set_pos((-5.0, 0.0, 0.05 - 0.002), envs_idx=[0])
+        compound.set_pos((-5.0, 0.0, 5.0), envs_idx=[2])
+        with no_cuda_sync():
+            robot_contacts_0 = robot.get_contacts(is_padded=True, envs_idx=[0], force_update=True)
+            robot_pairs_0 = robot.detect_collision(envs_idx=[0], is_padded=True)
+        assert robot_contacts_0["force_a"] is None
+        expected_robot_0 = torch.stack((robot_contacts_0["geom_a"], robot_contacts_0["geom_b"]), dim=-1)
+        assert_equal(robot_pairs_0, expected_robot_0.masked_fill(~robot_contacts_0["valid_mask"][..., None], -1))
+        assert solver.collider.get_contacts(envs_idx=[2]) is None
+        assert solver.collider.get_contacts(envs_idx=[0, 2]) is None
+        assert_equal(solver.collider.get_contacts(is_padded=True, envs_idx=[1])["force"], forces_after_step[1:2])
+
+        # Out-of-order selection detects remaining stale env 2 while reusing already-detected env 0.
+        pairs_20 = solver.detect_collision(envs_idx=[2, 0], is_padded=False)
+        is_compound_20 = (pairs_20 >= compound.geom_start) & (pairs_20 < compound.geom_end)
+        assert not is_compound_20[0].any() and is_compound_20[1].any()
+        assert_equal(solver.collider.get_contacts(is_padded=True, envs_idx=[1])["force"], forces_after_step[1:2])
+
+        # A subsequent geometry write invalidates previously detected contacts in that env alone.
+        compound.set_pos((-5.0, 0.0, 5.0), envs_idx=[0])
+        assert solver.collider.get_contacts(envs_idx=[0]) is None
+
+    # Explicit detection right after step invalidates solved forces while keeping contact points readable without sync.
+    scene.step()
+    with no_cuda_sync():
+        pairs_post_step = solver.detect_collision(is_padded=True)
+        contacts_post_step = solver.collider.get_contacts(is_padded=True)
+    assert contacts_post_step["force"] is None
+    assert solver.get_links_net_contact_force() is None
+    assert_equal(pairs_post_step, torch.stack((contacts_post_step["geom_a"], contacts_post_step["geom_b"]), dim=-1))
+
 
 @pytest.mark.required
 @pytest.mark.parametrize("enable_mujoco_compatibility", [True, False])
@@ -615,6 +714,12 @@ def test_getter_vs_state_post_step_consistency(enable_mujoco_compatibility):
     pos = box_link.get_pos()
     with pytest.raises(AssertionError) if enable_mujoco_compatibility else nullcontext():
         assert_allclose(dof_pos[:3], pos, atol=gs.EPS)
+
+    # Link linear acceleration must stay consistent with gravity under simultaneous translation and rotation regardless
+    # of whether kinematics are refreshed after integration.
+    box.set_dofs_velocity((1.0, -2.0, 3.0, 4.0, 5.0, 6.0))
+    scene.step()
+    assert_allclose(box.get_links_acc(), (0.0, 0.0, GRAVITY), atol=gs.EPS)
 
 
 @pytest.mark.required
@@ -822,6 +927,7 @@ def test_geom_pos_quat(n_envs, show_viewer):
 @pytest.mark.parametrize("batch_fixed_verts", [False, True])
 @pytest.mark.parametrize("relative", [False, True])
 def test_set_root_pose(batch_fixed_verts, relative, show_viewer, tol):
+    GRAVITY = (0.0, 0.0, -9.81)
     ROBOT_POS_ZERO = (0.0, 0.4, 0.1)
     ROBOT_EULER_ZERO = (0.0, 0.0, 90.0)
     CUBE_POS_ZERO = (0.65, 0.0, 0.02)
@@ -829,6 +935,9 @@ def test_set_root_pose(batch_fixed_verts, relative, show_viewer, tol):
     DELTA_THETA = 0.7
 
     scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            gravity=GRAVITY,
+        ),
         show_viewer=show_viewer,
         show_FPS=False,
     )
@@ -909,9 +1018,11 @@ def test_set_root_pose(batch_fixed_verts, relative, show_viewer, tol):
     # Spinning the box makes the authored origin orbit the internal one, so both are reported at the displacement 'd'
     # the position getters strip. The spin is about a principal body axis orthogonal to the offset position, so it is
     # torque-free and stays orthogonal to 'd', which collapses the acceleration transport to the centripetal term
-    # 'SPIN**2 * d' toward the internal origin.
+    # 'SPIN**2 * d' toward the internal origin. The acceleration takes 'd' at the start of the step, the instant it
+    # describes.
     SPIN = 5.0
     posed_box.set_dofs_velocity((0.0, 0.0, 0.0, SPIN, 0.0, 0.0))
+    offset_shift_start = posed_box.get_pos(relative=False) - posed_box.get_pos(relative=True)
     scene.step()
     omega = posed_box.get_ang()
     offset_shift = posed_box.get_pos(relative=False) - posed_box.get_pos(relative=True)
@@ -920,9 +1031,10 @@ def test_set_root_pose(batch_fixed_verts, relative, show_viewer, tol):
         posed_box.get_vel(relative=False) - torch.cross(omega, offset_shift, dim=-1),
         tol=tol,
     )
+    assert_allclose(posed_box.get_links_acc(relative=False)[..., 0, :], GRAVITY, tol=tol)
     assert_allclose(
         posed_box.get_links_acc(relative=True)[..., 0, :],
-        posed_box.get_links_acc(relative=False)[..., 0, :] + SPIN**2 * offset_shift,
+        posed_box.get_links_acc(relative=False)[..., 0, :] + SPIN**2 * offset_shift_start,
         tol=tol,
     )
 

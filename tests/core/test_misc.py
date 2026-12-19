@@ -18,12 +18,12 @@ import genesis as gs
 import genesis.utils.geom as gu
 import genesis.utils.point_cloud as pc
 from genesis.engine.interactive_scene import InteractiveScene
-from genesis.engine.sensors.camera import RasterizerCameraSensor
+from genesis.engine.sensors.camera import RasterizerCameraSensorArray
 from genesis.engine.solvers.rigid.collider.collider import kernel_detection
 from genesis.engine.solvers.rigid.rigid_solver import kernel_substep_dynamics
 from genesis.engine.state_change import ChangeLog, StateChange, Subscriber, Tracker
 from genesis.utils.cache import disable_owned_cache_release, enable_owned_cache_release
-from genesis.utils.data import Data, DataKind, Size, field, iter_data
+from genesis.utils.data import ENVS, Data, DataKind, Size, field, iter_data, iter_state_arrays
 from genesis.utils.misc import (
     assign_indexed_tensor,
     broadcast_tensor,
@@ -85,7 +85,7 @@ def test_rebuild_cache_persistence():
     scene.step()
     duck_verts = scene.entities[0].vgeoms[0].trimesh.vertices
     kernels = (kernel_substep_dynamics._primal, kernel_detection._primal)
-    kernels_n_materialized = {kernel: len(kernel.materialized_kernels) for kernel in kernels}
+    kernels_n_materialized = {kernel: len(kernel._materialized_kernels) for kernel in kernels}
 
     # A rebuilt scene shares the cached mesh data and already-materialized kernels while release is disabled, and loads
     # meshes anew otherwise. The destroyed scene sits in reference cycles, which only a garbage collection frees.
@@ -108,7 +108,7 @@ def test_rebuild_cache_persistence():
         assert np.shares_memory(scene.entities[0].vgeoms[0].trimesh.vertices, duck_verts) == is_release_disabled
         if is_release_disabled and gs.use_ndarray:
             for kernel in kernels:
-                assert len(kernel.materialized_kernels) == kernels_n_materialized[kernel]
+                assert len(kernel._materialized_kernels) == kernels_n_materialized[kernel]
 
     # Dropping a scene with a force field without calling destroy() must still release the cached container
     scene_ref = weakref.ref(scene)
@@ -191,14 +191,14 @@ def test_interactive_scene_rebuild(show_viewer, tol):
     interactive_scene = InteractiveScene(scene)
     scene.step()
     kernels = (kernel_substep_dynamics._primal, kernel_detection._primal)
-    kernels_n_materialized = {kernel: len(kernel.materialized_kernels) for kernel in kernels}
+    kernels_n_materialized = {kernel: len(kernel._materialized_kernels) for kernel in kernels}
 
     # Rebuilding without entities_kwargs preserves the existing entities, attachments, and materialized kernels
     interactive_scene.rebuild()
     scene.step()
     if gs.use_ndarray:
         for kernel in kernels:
-            assert len(kernel.materialized_kernels) == kernels_n_materialized[kernel]
+            assert len(kernel._materialized_kernels) == kernels_n_materialized[kernel]
     assert [entity.name for entity in scene.entities] == [
         "plane",
         "parent_a",
@@ -225,7 +225,7 @@ def test_interactive_scene_rebuild(show_viewer, tol):
 
     # Removing child_a1 preserves the surviving child_a2 attachment on parent_a, while removing parent_b and child_c
     # leaves child_b and parent_c as independent free entities and adding parent_copy places it at the requested pose.
-    kernels_n_materialized = {kernel: len(kernel.materialized_kernels) for kernel in kernels}
+    kernels_n_materialized = {kernel: len(kernel._materialized_kernels) for kernel in kernels}
     interactive_scene.rebuild(
         entities_kwargs={
             "plane": {"spec": scene.get_entity("plane").spec},
@@ -244,7 +244,7 @@ def test_interactive_scene_rebuild(show_viewer, tol):
     scene.step()
     if gs.use_ndarray:
         for kernel in kernels:
-            assert len(kernel.materialized_kernels) == kernels_n_materialized[kernel]
+            assert len(kernel._materialized_kernels) == kernels_n_materialized[kernel]
     assert [entity.name for entity in scene.entities] == [
         "plane",
         "parent_a",
@@ -282,44 +282,42 @@ def test_destroy_aborted_camera_build(monkeypatch, raise_before_build):
         )
     )
 
-    # The shared metadata outlives its entry in the sensor manager through this reference, so its fields stay readable
-    shared_metadata = camera._shared_metadata
+    # The array outlives its entry in the sensor manager through this reference, so its fields stay readable
+    array = camera._array
 
-    # Inject a bug either at build entry (no metadata population) or after the original build populated the renderer,
-    # the context, the sensors and the image cache.
-    original_build = RasterizerCameraSensor.build
+    # Inject a bug either at build entry (no renderer yet) or after the original build populated renderer and context.
+    original_build = RasterizerCameraSensorArray.build
 
-    def buggy_build(self):
+    def buggy_build(self, n_envs):
         if not raise_before_build:
-            original_build(self)
+            original_build(self, n_envs)
         raise RuntimeError("injected camera build failure")
 
-    monkeypatch.setattr(RasterizerCameraSensor, "build", buggy_build)
+    monkeypatch.setattr(RasterizerCameraSensorArray, "build", buggy_build)
 
-    # Count the teardowns of the shared metadata through an instance-level shadow, which leaves the class and every other
-    # metadata instance untouched, and is removed before any finalizer can fire.
-    original_destroy = shared_metadata.destroy
+    # Count the teardowns of the array through an instance-level shadow, which leaves the class and every other array
+    # untouched, and is removed before any finalizer can fire.
+    original_destroy = array.destroy
     destroy_call_count = [0]
 
     def tracked_destroy():
         destroy_call_count[0] += 1
         original_destroy()
 
-    shared_metadata.destroy = tracked_destroy
+    array.destroy = tracked_destroy
     try:
         # The aborted build is torn down at once, from whatever state it reached
         with pytest.raises(RuntimeError, match="injected camera build failure"):
             scene.build()
         assert destroy_call_count[0] == 1
-        assert shared_metadata.renderer is None
-        assert shared_metadata.context is None
-        assert shared_metadata.sensors is None
-        assert shared_metadata.image_cache is None
+        assert array.renderer is None
+        assert array.context is None
+        assert not array.images
 
         # Destroying the scene afterwards tears nothing down twice
         scene.destroy()
     finally:
-        del shared_metadata.destroy
+        del array.destroy
     assert destroy_call_count[0] == 1
 
 
@@ -623,17 +621,17 @@ def test_tensor_read_write_mixed_selection():
             for dtype in (gs.tc_float, torch.uint32):
                 tensor_scalar = torch.as_tensor(tensor_ref, dtype=dtype, device=gs.device)
                 tensor_block = torch.as_tensor(tensor_ref, dtype=dtype, device=gs.device)
-                block = np.arange(len(idx_0) * len(idx_1)).reshape((len(idx_0), len(idx_1)))
-                block_t = torch.as_tensor(block, dtype=dtype, device=gs.device)
+                block_np = np.arange(len(idx_0) * len(idx_1)).reshape((len(idx_0), len(idx_1)))
+                block = torch.as_tensor(block_np, dtype=dtype, device=gs.device)
                 with no_cuda_sync():
                     mask = indices_to_mask(selection_0, selection_1)
                     assign_indexed_tensor(tensor_scalar, mask, 7)
-                    assign_indexed_tensor(tensor_block, mask, block_t)
+                    assign_indexed_tensor(tensor_block, mask, block)
                 expected_scalar = tensor_ref.copy()
                 expected_scalar[idx] = 7
                 assert_equal(tensor_scalar, expected_scalar)
                 expected_block = tensor_ref.copy()
-                expected_block[idx] = block
+                expected_block[idx] = block_np
                 assert_equal(tensor_block, expected_block)
 
     # 'allow_fancy=False' turns a single-element device tensor into a slice view and rejects multi-element selections.
@@ -1010,6 +1008,42 @@ def test_changelog_refresh():
     changelog.add(data.vel, envs_idx=[1])
     assert not changelog.is_fresh(data.chained)
 
+    # Querying envs_stale and passing the returned mask to a manual masked kernel clears pending staleness on the host
+    # without registering a refresh, while a partial subset leaves the remaining stale environments pending.
+    manual_data = _DummyData(sizes={ENVS: N_ENVS})
+    manual_log = ChangeLog(N_ENVS)
+    manual_log.register_arrays(iter_data(SimpleNamespace(data=manual_data), "data"))
+    write_array(manual_data.vel, torch.tensor([1.0, 2.0, 3.0], dtype=gs.tc_float, device=gs.device))
+    write_array(manual_data.derived, torch.tensor([1.0, 2.0, 3.0], dtype=gs.tc_float, device=gs.device))
+    manual_log.commit()
+    write_array(manual_data.vel, torch.tensor([10.0, 20.0, 30.0], dtype=gs.tc_float, device=gs.device))
+    manual_log.add(manual_data.pos, envs_idx=[0, 2])
+    assert qd_to_torch(manual_data.derived) is None
+    envs_stale = manual_log.envs_stale(manual_data.derived)
+    assert_equal(envs_stale, [True, False, True])
+    env_0_mask = torch.tensor([True, False, False], dtype=torch.bool, device=gs.device)
+    if gs.backend == gs.metal:
+        torch.mps.synchronize()
+    kernel_refresh_derived(env_0_mask, manual_data)
+    assert manual_log.is_fresh(manual_data.derived, envs_idx=[0, 1])
+    assert not manual_log.is_fresh(manual_data.derived, envs_idx=[2])
+    envs_stale_rem = manual_log.envs_stale(manual_data.derived)
+    assert_equal(envs_stale_rem, [False, False, True])
+    if gs.backend == gs.metal:
+        torch.mps.synchronize()
+    kernel_refresh_derived(envs_stale_rem, manual_data)
+    assert manual_log.is_fresh(manual_data.derived)
+    assert_equal(qd_to_torch(manual_data.derived), [10.0, 2.0, 30.0])
+
+    manual_log.add(manual_data.pos, envs_idx=[1])
+    envs_stale_1 = manual_log.envs_stale(manual_data.derived)
+    assert_equal(envs_stale_1, [False, True, False])
+    if gs.backend == gs.metal:
+        torch.mps.synchronize()
+    kernel_refresh_derived(envs_stale_1, manual_data)
+    assert manual_log.is_fresh(manual_data.derived)
+    assert_equal(qd_to_torch(manual_data.derived), [10.0, 20.0, 30.0])
+
     # Restoring a state records scratch writes and drops pending item-tracking refreshes, while later writes fire them
     item_data = _DummyData(sizes={ENVS: N_ENVS})
     item_log = ChangeLog(N_ENVS)
@@ -1364,3 +1398,81 @@ def test_warn_solver_numerical_stability(boxes_size, caplog):
     with caplog.at_level("WARNING"):
         scene.build()
     assert any("too small for the constraint solver" in record.message for record in caplog.records)
+
+
+@pytest.mark.required
+def test_data_kind_inheritance():
+    ITEMS = Size("items")
+
+    class _Leaf(Data):
+        x: qd.Tensor = field(float)
+
+    class _Mid(Data):
+        leaf: _Leaf
+
+    class _OwnKind(Data, kind=DataKind.SCRATCH):
+        val: qd.Tensor = field(float)
+        override_leaf: qd.Tensor = field(float, kind=DataKind.DERIVED)
+
+    class _ConstLeaf(Data):
+        eps: qd.Tensor = field(float, shape=())
+        arr: qd.Tensor = field(float, shape=(ITEMS,))
+
+    class _ConstRoot(Data, kind=DataKind.CONSTANT):
+        sub: _ConstLeaf
+
+    class _Root(Data, kind=DataKind.STATE, invalidated_by=(StateChange.GEOMETRY,)):
+        inherited: _Mid = field(shape=(ITEMS, ENVS))
+        own_kind: _OwnKind = field(shape=(ITEMS, ENVS))
+        field_override: _OwnKind = field(shape=(ITEMS, ENVS), kind=DataKind.INFO, invalidated_by=(StateChange.MODEL,))
+        direct: qd.Tensor = field(float, shape=(ENVS,), kind=DataKind.DERIVED)
+
+    root = _Root(sizes={"items": 2, "envs": 3})
+    items = {item.name: item for item in iter_data(SimpleNamespace(root=root), "root")}
+
+    # Kind and shape propagate into nested Data structs whose own kind is None, while class-level invalidated_by stays
+    # scoped to direct arrays of the struct.
+    assert items["root.inherited.leaf.x"].kind == DataKind.STATE
+    assert items["root.inherited.leaf.x"].invalidated_by is None
+    assert items["root.inherited.leaf.x"].envs_axis == 1
+
+    # A nested Data struct declaring its own kind overrides the enclosing default.
+    assert items["root.own_kind.val"].kind == DataKind.SCRATCH
+    assert items["root.own_kind.val"].invalidated_by is None
+    assert items["root.own_kind.override_leaf"].kind == DataKind.DERIVED
+
+    # Field-level kind/invalidated_by override a member's class defaults, while deeper leaf specs still take precedence.
+    assert items["root.field_override.val"].kind == DataKind.INFO
+    assert items["root.field_override.val"].invalidated_by == (StateChange.MODEL,)
+    assert items["root.field_override.override_leaf"].kind == DataKind.DERIVED
+    assert items["root.field_override.override_leaf"].invalidated_by == (StateChange.MODEL,)
+
+    assert items["root.direct"].kind == DataKind.DERIVED
+    assert items["root.direct"].invalidated_by == (StateChange.GEOMETRY,)
+    assert items["root.direct"].envs_axis == 0
+
+    # iter_state_arrays resolves kinds identically to iter_data (excluding INFO and CONSTANT).
+    state_paths = {path for path, _ in iter_state_arrays(root)}
+    assert state_paths == {
+        ("inherited", "leaf", "x"),
+        ("own_kind", "val"),
+        ("own_kind", "override_leaf"),
+        ("field_override", "override_leaf"),
+        ("direct",),
+    }
+
+    # Nested Data with kind=None inside a CONSTANT root recognizes scalar constants and yields no state arrays.
+    const_root = _ConstRoot(sizes={"items": 2}, values={"sub": {"eps": 1e-4}})
+    const_items = {item.name: item for item in iter_data(SimpleNamespace(c=const_root), "c")}
+    assert const_items["c.sub.eps"].kind == DataKind.CONSTANT
+    assert const_items["c.sub.arr"].kind == DataKind.CONSTANT
+    assert list(iter_state_arrays(const_root)) == []
+
+    # Bare per-env array preserves explicit envs_axis; untyped nested Data raises when no kind is given anywhere.
+    bare = torch.zeros(3, dtype=gs.tc_int, device=gs.device)
+    (bare_item,) = list(iter_data(SimpleNamespace(bare=bare), "bare", DataKind.STATE, envs_axis=0))
+    assert bare_item.envs_axis == 0
+
+    untyped = _Leaf()
+    with pytest.raises(gs.GenesisException, match="gives a kind"):
+        list(iter_data(SimpleNamespace(u=untyped), "u"))

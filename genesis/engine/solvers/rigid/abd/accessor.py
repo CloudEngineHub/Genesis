@@ -629,6 +629,25 @@ def kernel_set_dofs_limit(
 
 
 @qd.kernel(fastcache=True)
+def kernel_set_dofs_vel_limit(
+    dofs_idx: qd.types.ndarray(),
+    envs_idx: qd.types.ndarray(),
+    vel_limit: qd.types.ndarray(),
+    dyn_info: DynInfo,
+    rigid_config: qd.template(),
+):
+    qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
+    if qd.static(rigid_config.batch_dofs_info):
+        for i_d_, i_b_ in qd.ndrange(
+            dofs_idx.shape[0], envs_idx.shape[0], axes=qd.static(eoa(dyn_info.dofs.vel_limit))
+        ):
+            dyn_info.dofs.vel_limit[dofs_idx[i_d_], envs_idx[i_b_]] = vel_limit[i_b_, i_d_]
+    else:
+        for i_d_ in range(dofs_idx.shape[0]):
+            dyn_info.dofs.vel_limit[dofs_idx[i_d_]] = vel_limit[i_d_]
+
+
+@qd.kernel(fastcache=True)
 def kernel_set_dofs_velocity(
     dofs_idx: qd.types.ndarray(),
     envs_idx: qd.types.ndarray(),
@@ -782,9 +801,13 @@ def kernel_control_dofs_position_velocity(
 
 @qd.func
 def func_link_offset_shift(
-    i_l: int, i_b: int, links_offset_pos: qd.types.ndarray(), links_offset_quat: qd.types.ndarray(), dyn_state: DynState
+    i_l: int,
+    i_b: int,
+    link_quat: qd.types.vector(4),
+    links_offset_pos: qd.types.ndarray(),
+    links_offset_quat: qd.types.ndarray(),
 ):
-    """World-frame displacement from the authored link origin to the internal one.
+    """World-frame displacement from the authored link origin to the internal one, for a given link orientation.
 
     The offset tensors carry a leading environment axis only when the offset is environment-specific.
     """
@@ -795,7 +818,7 @@ def func_link_offset_shift(
     offset_quat = qd.Vector.zero(gs.qd_float, 4)
     for i in qd.static(range(4)):
         offset_quat[i] = links_offset_quat[I_l, i]
-    authored_quat = gu.qd_transform_quat_by_quat(gu.qd_inv_quat(offset_quat), dyn_state.links.quat[i_l, i_b])
+    authored_quat = gu.qd_transform_quat_by_quat(gu.qd_inv_quat(offset_quat), link_quat)
     return gu.qd_transform_by_quat(offset_pos, authored_quat)
 
 
@@ -825,7 +848,8 @@ def kernel_get_links_vel(
         if qd.static(ref == gs.link_ref_frame.link_origin):
             cpos = dyn_state.links.pos[i_l, i_b] - dyn_state.links.root_COM[i_l, i_b]
             if qd.static(is_relative):
-                cpos = cpos - func_link_offset_shift(i_l, i_b, links_offset_pos, links_offset_quat, dyn_state)
+                link_quat = dyn_state.links.quat[i_l, i_b]
+                cpos = cpos - func_link_offset_shift(i_l, i_b, link_quat, links_offset_pos, links_offset_quat)
             vel = vel + dyn_state.links.cd_ang[i_l, i_b].cross(cpos)
 
         for i in qd.static(range(3)):
@@ -848,17 +872,15 @@ def kernel_get_links_acc(
         i_l = links_idx[i_l_]
         i_b = envs_idx[i_b_]
 
-        # Compute links spatial acceleration expressed at links origin in world coordinates
-        cpos = dyn_state.links.pos[i_l, i_b] - dyn_state.links.root_COM[i_l, i_b]
+        # The transport to the authored link origin takes the orientation and angular velocity at the instant of the
+        # acceleration (see acc_lin in rigid/data.py)
+        acc_classic_lin = dyn_state.links.acc_lin[i_l, i_b]
         if qd.static(is_relative):
-            cpos = cpos - func_link_offset_shift(i_l, i_b, links_offset_pos, links_offset_quat, dyn_state)
-        acc_ang = dyn_state.links.cacc_ang[i_l, i_b]
-        acc_lin = dyn_state.links.cacc_vel[i_l, i_b] + acc_ang.cross(cpos)
-
-        # Compute links classical linear acceleration expressed at links origin in world coordinates
-        cd_ang = dyn_state.links.cd_ang[i_l, i_b]
-        vel = dyn_state.links.cd_vel[i_l, i_b] + cd_ang.cross(cpos)
-        acc_classic_lin = acc_lin + cd_ang.cross(vel)
+            link_quat = dyn_state.links.acc_quat[i_l, i_b]
+            offset_shift = func_link_offset_shift(i_l, i_b, link_quat, links_offset_pos, links_offset_quat)
+            acc_ang = dyn_state.links.cacc_ang[i_l, i_b]
+            ang = dyn_state.links.acc_cd_ang[i_l, i_b]
+            acc_classic_lin = acc_classic_lin - acc_ang.cross(offset_shift) - ang.cross(ang.cross(offset_shift))
 
         for i in qd.static(range(3)):
             tensor[i_b_, i_l_, i] = acc_classic_lin[i]

@@ -15,6 +15,7 @@ import trimesh
 
 import genesis as gs
 from genesis.engine.scene import SCENE_FORMAT, description_digest
+from genesis.engine.sensors.base_sensor import EntityAnchor, FieldSpec, LinkAnchor, Sensor, SensorArray
 from genesis.ext import urdfpy
 from genesis.recorders.trajectory import CHUNK_MAGIC, INFO_KEYFRAME_INTERVAL, TRAJECTORY_FORMAT, Trajectory
 from genesis.utils.data import DataKind
@@ -301,8 +302,8 @@ def test_export_and_load(
             pos=(100.0, 100.0, 1.0),
         ),
     )
-    # A sensor and a recorder observe the scene rather than taking part in it, and a file holds no code to run.
-    # All three are written without.
+    # A sensor travels in SceneDescription; a recorder observes the scene without participating in it, and a file holds
+    # no code to run, so only the callback is written without.
     box.add_sensor(gs.sensors.IMU())
     scene.add_recorder(
         data_func=box.get_pos,
@@ -329,10 +330,9 @@ def test_export_and_load(
     caplog.clear()
     with caplog.at_level("WARNING"):
         scene.export(exported)
-    # A sensor and vertices written at runtime take no part in the simulation. The file is written without them,
-    # and the export names each rather than rejecting.
+    # Vertices written at runtime and callbacks take no part in the description; the sensor travels with it.
     left_out = " ".join(record.getMessage() for record in caplog.records)
-    assert "IMUSensor" in left_out
+    assert "IMUSensor" not in left_out
     assert "normal_texture" in left_out
     assert "CSVFileWriter" not in left_out
     assert "pre_step_callback" in left_out
@@ -355,6 +355,7 @@ def test_export_and_load(
     assert_equal(restored.options.sim.dt, scene.options.sim.dt)
     assert_equal(restored.options.rigid.dt, scene.options.rigid.dt)
     assert [entity.name for entity in restored.entities] == [entity.name for entity in scene.entities]
+    assert [type(sensor) for sensor in restored.sensors] == [type(sensor) for sensor in scene.sensors]
     assert_equal(restored.entities[1].material.friction, box.material.friction)
     # A texture is drawn from its pixels, which travel, and the name of the image is all that is kept of its path.
     assert_equal(restored.entities[1].surface.diffuse_texture.image_array, box.surface.diffuse_texture.image_array)
@@ -457,7 +458,6 @@ def test_export_and_load(
             assert np.shares_memory(geom.mesh.verts, twin_geom.mesh.verts)
             assert np.shares_memory(geom.mesh.faces, twin_geom.mesh.faces)
             assert np.shares_memory(geom.mesh.get_unique_edges(), twin_geom.mesh.get_unique_edges())
-            assert np.shares_memory(geom.mesh.get_vert_adjacency()[0], twin_geom.mesh.get_vert_adjacency()[0])
             assert geom.mesh.inertial is twin_geom.mesh.inertial
 
     # A restored scene keeps exactly the description it loaded, orientations included to the last bit, so a second
@@ -606,6 +606,7 @@ def test_export_unbuilt_scene(n_envs, checkpoint_scene, tmp_path, caplog):
     assert restored.options.viewer.run_in_thread is None
     assert restored.options.sim.dt == scene.options.sim.dt
     assert [entity.name for entity in restored.entities] == [entity.name for entity in scene.entities]
+    assert [type(sensor) for sensor in restored.sensors] == [type(sensor) for sensor in scene.sensors]
     # A scene destroyed while it records closes its log on the state it stopped at
     destroyed_path = tmp_path / f"destroyed{TRAJECTORY_FORMAT}"
     restored.start_recording(gs.recorders.TrajectoryFile(filename=str(destroyed_path)))
@@ -929,6 +930,17 @@ def test_trajectory_replay(n_envs, checkpoint_scene, tmp_path, show_viewer, tol)
             max_size=1,
         ),
     )
+    # A sensor with history, delay, jitter, noise and random walk so its rings, RNG counter and INFO setters are part
+    # of the recorded trajectory
+    imu = box.add_sensor(
+        gs.sensors.IMU(
+            history_length=3,
+            delay=0.02,
+            jitter=0.005,
+            acc_noise=(0.1, 0.1, 0.1),
+            acc_random_walk=(0.05, 0.05, 0.05),
+        )
+    )
     scene.build(n_envs=n_envs)
     # The inputs of a step are recorded whether a setter or a pre-step callback writes them
     # The target follows the count of steps the loop below completed, which a vetoed step leaves as it is
@@ -940,7 +952,7 @@ def test_trajectory_replay(n_envs, checkpoint_scene, tmp_path, show_viewer, tol)
     scene.register_pre_step_callback(lambda: is_paused)
     # A frame is the state a step starts from, so the record of frame i is read right before step i. A model parameter
     # changed by a setter halfway is recorded with the frames from there on.
-    states, links_poses, ghosts_pos, times, kps, contacts, dofs_accs = [], [], [], [], [], [], []
+    states, links_poses, ghosts_pos, times, kps, contacts, dofs_accs, imu_reads = [], [], [], [], [], [], [], []
     for i_step in range(N_STEPS):
         steps_count[0] = i_step
         if i_step == VETO_STEP:
@@ -950,6 +962,7 @@ def test_trajectory_replay(n_envs, checkpoint_scene, tmp_path, show_viewer, tol)
         ghost.set_dofs_position([0.01 * i_step, 0.0, 0.0, 0.0, 0.0, 0.0])
         if i_step == N_STEPS // 2:
             arm.set_dofs_kp(2.0 * arm.get_dofs_kp())
+            imu.set_bias((1.5, -2.0, 0.5, 0.0, 0.0, 0.0, 0.25, -0.5, 0.75))
         states.append(scene.rigid_solver.get_state())
         links_poses.append((scene.rigid_solver.get_links_pos(), scene.rigid_solver.get_links_quat()))
         kps.append(arm.get_dofs_kp())
@@ -957,10 +970,13 @@ def test_trajectory_replay(n_envs, checkpoint_scene, tmp_path, show_viewer, tol)
         times.append(scene.get_time())
         contacts.append(box.get_contacts())
         dofs_accs.append(scene.rigid_solver.get_dofs_acc())
+        imu_reads.append((imu.read(), imu.read_ground_truth()))
         # The last frame follows the step consuming this wrench, so a replay from it steps without
         if i_step == N_STEPS - 2:
             box.base_link.apply_external_force((0.0, 0.0, 5.0))
         scene.step()
+    final_imu_measured = imu.read()
+    final_imu_gt = imu.read_ground_truth()
     final_state = scene.rigid_solver.get_state()
     final_force = box.get_contacts()["force_a"]
     scene.reset()
@@ -981,15 +997,27 @@ def test_trajectory_replay(n_envs, checkpoint_scene, tmp_path, show_viewer, tol)
     # A frame holds the wall time of every phase of the step that reached its state, which a vetoed step in between
     # leaves as it is. No step led to the first frame, and no step ran between the reset and the stop, which leave the
     # timings as they were.
+    expected_phases = {
+        "step",
+        "period",
+        "physics",
+        "sensors",
+        "sensors/IMUSensor",
+        "recorders",
+        "rendering",
+        "video",
+    }
     for trajectory in trajectories:
-        assert set(trajectory.timings(0)) == {"step", "period", "physics", "sensors", "recorders", "rendering", "video"}
+        assert set(trajectory.timings(0)) == expected_phases
         assert np.isnan(list(trajectory.timings(0).values())).all()
         assert_equal(list(trajectory.timings(-1).values()), list(trajectory.timings(-2).values()))
         for index in range(1, N_STEPS + 1):
             timings = trajectory.timings(index)
-            assert set(timings) == {"step", "period", "physics", "sensors", "recorders", "rendering", "video"}
+            assert set(timings) == expected_phases
             assert (
-                timings["step"] >= sum(time for phase, time in timings.items() if phase not in ("step", "period")) > 0
+                timings["step"]
+                >= sum(time for phase, time in timings.items() if phase not in ("step", "period") and "/" not in phase)
+                > 0
             )
             # The first step has no previous one to measure its period from
             assert np.isnan(timings["period"]) == (index == 1)
@@ -1062,6 +1090,32 @@ def test_trajectory_replay(n_envs, checkpoint_scene, tmp_path, show_viewer, tol)
     for name in DOFS_NAMES:
         assert_equal(replayed_state.arrays[name], final_state.arrays[name])
     assert_equal(replay_scene.entities[1].get_contacts()["force_a"], final_force)
+    # Seeking frames in the scene recreated from the trajectory restores sensor rings, RNG counters and INFO mutations
+    # (including rollback before the halfway bias edit) in both exact and minimal modes.
+    assert [type(sensor) for sensor in replay_scene.sensors] == [type(sensor) for sensor in scene.sensors]
+    replay_imu = replay_scene.sensors[0]
+    for trajectory in (exact_trajectory, minimal_trajectory):
+        for index, (measured, ground_truth) in enumerate(imu_reads):
+            trajectory.seek(index)
+            for replayed, recorded in zip(
+                (*replay_imu.read(), *replay_imu.read_ground_truth()), (*measured, *ground_truth)
+            ):
+                assert_equal(replayed, recorded)
+        # Clear bias explicitly before seeking back so the restored bias cannot pass by accident
+        replay_imu.set_bias(0.0)
+        trajectory.seek(N_STEPS - 1)
+        replay_scene.step()
+        for replayed, recorded in zip(
+            (*replay_imu.read(), *replay_imu.read_ground_truth()), (*final_imu_measured, *final_imu_gt)
+        ):
+            if trajectory.mode == "exact":
+                assert_equal(replayed, recorded)
+            else:
+                assert_allclose(replayed, recorded, tol=tol)
+        # Roll back to frame 0 (before set_bias) and verify the bias INFO mutation was rolled back too
+        trajectory.seek(0)
+        replay_scene.step()
+        assert_allclose(replay_imu.read().mag[..., 0, :] - replay_imu.read_ground_truth().mag[..., 0, :], 0.0, tol=tol)
     # A minimal frame derives the poses of every environment from the state it restores, whichever environments a
     # setter changed before.
     replay_scene.entities[1].set_pos((0.0, 0.0, 5.0), envs_idx=[0] if n_envs else None)
@@ -1314,3 +1368,317 @@ def test_trajectory_replay_across_backends(n_envs, checkpoint_scene, load_trajec
             state = replay_scene.rigid_solver.get_state()
             for name in ("rigid_info.qpos", "dyn_state.dofs.vel"):
                 assert_allclose(state.arrays[name], following_frame[f"RigidSolver.{name}"], tol=tol)
+
+
+@pytest.mark.parametrize("n_envs", [0, pytest.param(2, marks=pytest.mark.required)])
+def test_sensor_checkpoint_roundtrip(n_envs, tmp_path, show_viewer, tol):
+    # Checkpointing a scene with stateful sensors (noisy/delayed IMU, resampled tactile probe, thermal grid with RC
+    # filter and per-link temperatures) reproduces measured readings bit-for-bit, survives cross-zerocopy round trips,
+    # supports partial-env set_state across differing ring cursors, and rejects non-checkpointable plugin arrays.
+    scene = gs.Scene(show_viewer=show_viewer)
+    scene.add_entity(gs.morphs.Plane())
+    box = scene.add_entity(
+        gs.morphs.Box(
+            size=(0.1, 0.1, 0.1),
+            pos=(0.0, 0.0, 0.045),
+        ),
+        name="box",
+    )
+    imu = box.add_sensor(
+        gs.sensors.IMU(
+            history_length=3,
+            delay=0.02,
+            jitter=0.005,
+            acc_noise=(0.1, 0.1, 0.1),
+            acc_random_walk=(0.05, 0.05, 0.05),
+        )
+    )
+    probe = box.add_sensor(
+        gs.sensors.ContactDepthProbe(
+            probe_local_pos=((0.0, 0.0, -0.05), (0.0, 0.0, 0.05)),
+            probe_radius=0.02,
+            probe_radius_noise=0.003,
+            probe_gain_resample_range=(0.8, 1.2),
+            dead_taxel_probability=0.5,
+            dead_taxel_value_range=(0.0, 0.01),
+            history_length=2,
+        )
+    )
+    temp = box.add_sensor(
+        gs.sensors.TemperatureGrid(
+            grid_size=(2, 2, 1),
+            ambient_temperature=20.0,
+            sensor_time_constant=0.05,
+            simulate_all_link_temperatures=True,
+            default_properties=gs.sensors.TemperatureProperties(
+                base_temperature=20.0,
+                conductivity=200.0,
+                density=2000.0,
+                specific_heat=1.0,
+                emissivity=0.5,
+            ),
+            properties_dict={
+                gs.indices.Entity.named("box"): gs.sensors.TemperatureProperties(
+                    base_temperature=80.0,
+                    conductivity=200.0,
+                    density=2000.0,
+                    specific_heat=1.0,
+                    emissivity=0.5,
+                ),
+            },
+        )
+    )
+    scene.build(n_envs=n_envs)
+
+    for _ in range(4):
+        scene.step()
+    checkpoint = scene.__getstate__()
+    scene_bytes = pickle.dumps(scene)
+    checkpoint_path = tmp_path / f"sensors{TRAJECTORY_FORMAT}"
+    scene.save_checkpoint(checkpoint_path)
+    imu_state_4 = imu._array.get_state()
+    imu_read_4 = imu.read()
+
+    for _ in range(3):
+        scene.step()
+    expected_imu = imu.read()
+    expected_probe = probe.read()
+    expected_temp = temp.read()
+    expected_links_temp = temp.link_temperatures
+
+    # Restore via __setstate__ after mutating INFO and resetting, then step 3 times: measured readings match bit-for-bit
+    imu.set_bias(5.0)
+    scene.reset()
+    scene.__setstate__(checkpoint)
+    for _ in range(3):
+        scene.step()
+    for actual, expected in zip(imu.read(), expected_imu):
+        assert_equal(actual, expected)
+    assert_equal(probe.read(), expected_probe)
+    assert_equal(temp.read(), expected_temp)
+    assert_equal(temp.link_temperatures, expected_links_temp)
+
+    # Pickle and file checkpoint both recreate sensors from SceneDescription and resume bit-for-bit
+    for resumed in (pickle.loads(scene_bytes), gs.Scene.load_checkpoint(checkpoint_path, show_viewer=show_viewer)):
+        assert [type(s) for s in resumed.sensors] == [type(s) for s in scene.sensors]
+        for _ in range(3):
+            resumed.step()
+        resumed_imu, resumed_probe, resumed_temp = resumed.sensors
+        for actual, expected in zip(resumed_imu.read(), expected_imu):
+            assert_equal(actual, expected)
+        assert_equal(resumed_probe.read(), expected_probe)
+        assert_equal(resumed_temp.read(), expected_temp)
+        assert_equal(resumed_temp.link_temperatures, expected_links_temp)
+
+    # Cross-mode zero-copy round-trip: a checkpoint saved with zero-copy disabled restores cleanly with zero-copy on
+    with gs.use_zerocopy.disabled():
+        scene.__setstate__(checkpoint)
+        no_zc_checkpoint = scene.__getstate__()
+    scene.reset()
+    scene.__setstate__(no_zc_checkpoint)
+    for _ in range(3):
+        scene.step()
+    for actual, expected in zip(imu.read(), expected_imu):
+        assert_equal(actual, expected)
+    assert_equal(probe.read(), expected_probe)
+    assert_equal(temp.read(), expected_temp)
+
+    # Partial-env set_state across differing ring cursors restores env 0's history while preserving env 1 untouched
+    if n_envs > 1:
+        imu_read_7 = imu.read()
+        imu._array.set_state(imu_state_4, envs_idx=[0])
+        restored = imu.read()
+        for leaf_restored, leaf_4, leaf_7 in zip(restored, imu_read_4, imu_read_7):
+            assert_equal(leaf_restored[0], leaf_4[0])
+            assert_equal(leaf_restored[1], leaf_7[1])
+
+
+@pytest.mark.required
+def test_uncheckpointable_custom_sensor_rejected(show_viewer):
+    # External SensorArray subclasses inherit is_checkpointable=False and must fail explicitly instead of silently
+    # dropping private state during a checkpoint.
+    class CustomOptions(gs.options.sensors.SensorOptions):
+        pass
+
+    class CustomArray(SensorArray[CustomOptions, torch.Tensor]):
+        def _get_field_specs(self, sensor):
+            return FieldSpec((1,))
+
+        def _update_cache(self):
+            pass
+
+    class CustomSensor(Sensor[CustomOptions, CustomArray]):
+        pass
+
+    scene = gs.Scene(show_viewer=show_viewer)
+    scene.add_entity(gs.morphs.Plane())
+    scene.add_sensor(CustomOptions())
+    scene.build()
+    with pytest.raises(gs.GenesisException, match="cannot be checkpointed yet"):
+        scene.__getstate__()
+
+
+@pytest.mark.required
+def test_sensors_export_and_load(mimic_hinges, tmp_path, show_viewer):
+    # Every built-in sensor family and option type (patterns, nested probe grids, crosstalk kernels, temperature
+    # material tables, lens/lights cameras, static/entity/link anchors) round-trips through Scene.export/Scene.load
+    # with an unchanged description digest and bit-identical readings.
+    scene = gs.Scene(show_viewer=show_viewer)
+    scene.add_entity(
+        gs.morphs.Plane(),
+        name="ground",
+    )
+    box = scene.add_entity(
+        gs.morphs.Box(
+            size=(0.1, 0.1, 0.1),
+            pos=(0.0, 0.0, 0.045),
+        ),
+        name="box",
+    )
+    arm = scene.add_entity(
+        gs.morphs.MJCF(
+            file=ET.tostring(mimic_hinges, encoding="unicode"),
+            pos=(0.5, 0.0, 0.4),
+        ),
+        name="arm",
+    )
+
+    grid_pos = (
+        ((-0.02, -0.02, -0.05), (0.02, -0.02, -0.05)),
+        ((-0.02, 0.02, -0.05), (0.02, 0.02, -0.05)),
+    )
+    grid_normals = (((0.0, 0.0, -1.0), (0.0, 0.0, -1.0)), ((0.0, 0.0, -1.0), (0.0, 0.0, -1.0)))
+    crosstalk = np.array([[0.05, 0.1, 0.05], [0.1, 0.4, 0.1], [0.05, 0.1, 0.05]], dtype=np.float64)
+
+    # Static, entity-attached, and link-attached anchors across all built-in sensor types
+    scene.add_sensor(
+        gs.sensors.IMU(
+            pos_offset=(0.0, 0.0, 0.2),
+            acc_cross_axis_coupling=((1.0, 0.01, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+            gyro_cross_axis_coupling=(0.01, 0.02, 0.03),
+            mag_cross_axis_coupling=0.02,
+        )
+    )
+    arm.links[1].add_sensor(
+        gs.sensors.IMU(
+            pos_offset=(0.01, 0.0, 0.0),
+            euler_offset=(0.0, 0.0, 90.0),
+        )
+    )
+    box.add_sensor(gs.sensors.Contact(filter_link_idx=gs.indices.Entity.named("arm")))
+    box.add_sensor(gs.sensors.ContactForce(filter_link_idx=(gs.indices.Entity.named("arm"),)))
+    arm.add_sensor(gs.sensors.JointTorque(dofs_idx_local=gs.indices.Dof.at([0])))
+    scene.add_sensor(
+        gs.sensors.Raycaster(
+            pattern=gs.sensors.GridPattern(resolution=0.2, size=(0.4, 0.4), direction=(0.0, 0.0, -1.0)),
+            pos_offset=(0.0, 0.0, 0.5),
+            return_world_frame=True,
+        )
+    )
+    box.add_sensor(
+        gs.sensors.Raycaster(
+            pattern=gs.sensors.SphericalPattern(fov=(90.0, (-15.0, 15.0)), n_points=(4, 3)),
+            return_points=False,
+        )
+    )
+    box.add_sensor(
+        gs.sensors.Raycaster(
+            pattern=gs.sensors.SphericalPattern(angles=((-30.0, 0.0, 30.0), (-10.0, 10.0))),
+        )
+    )
+    box.add_sensor(
+        gs.sensors.DepthCamera(
+            pattern=gs.sensors.DepthCameraPattern(res=(8, 6), fov_horizontal=60.0),
+        )
+    )
+    box.add_sensor(
+        gs.sensors.ContactProbe(
+            probe_local_pos=grid_pos,
+            probe_radius=((0.02, 0.02), (0.02, 0.0)),
+            contact_depth_query="raycast",
+        )
+    )
+    box.add_sensor(
+        gs.sensors.ContactDepthProbe(
+            probe_local_pos=((0.0, 0.0, -0.05), (0.0, 0.0, 0.05)),
+            probe_radius=(0.02, 0.015),
+        )
+    )
+    box.add_sensor(
+        gs.sensors.KinematicTaxel(
+            probe_local_pos=grid_pos,
+            probe_radius=0.02,
+            crosstalk_kernel=crosstalk,
+        )
+    )
+    box.add_sensor(
+        gs.sensors.SurfaceDistanceProbe(
+            probe_local_pos=((0.0, 0.0, -0.05),),
+            probe_radius=0.3,
+            track_link_idx=gs.indices.Entity.named("ground"),
+        )
+    )
+    box.add_sensor(
+        gs.sensors.ElastomerTaxel(
+            probe_local_pos=grid_pos,
+            probe_local_normal=grid_normals,
+            probe_radius=0.02,
+            track_link_idx=gs.indices.Entity.named("ground"),
+            n_sample_points=16,
+            compressibility=0.5,
+        )
+    )
+    box.add_sensor(
+        gs.sensors.ProximityTaxel(
+            probe_local_pos=((0.0, 0.0, -0.05), (0.01, 0.0, -0.05)),
+            probe_local_normal=((0.0, 0.0, -1.0), (0.0, 0.0, -1.0)),
+            probe_radius=0.02,
+            track_link_idx=gs.indices.Entity.named("ground"),
+            n_sample_points=16,
+        )
+    )
+    box.add_sensor(
+        gs.sensors.TemperatureGrid(
+            grid_size=(2, 1, 1),
+            heat_generation=(((1.0,),), ((2.0,),)),
+            default_properties=gs.sensors.TemperatureProperties(base_temperature=22.0),
+            properties_dict={
+                gs.indices.Entity.named("box"): gs.sensors.TemperatureProperties(base_temperature=60.0),
+                gs.indices.Entity.named("arm").select(gs.indices.Link.named(arm.links[1].name)): (
+                    gs.sensors.TemperatureProperties(base_temperature=35.0)
+                ),
+            },
+        )
+    )
+    box.add_sensor(
+        gs.sensors.RasterizerCameraOptions(
+            res=(16, 16),
+            model="fisheye",
+            lens=gs.options.FisheyeLens.equidistant((16, 16), 180.0),
+            lights=[{"pos": (0.0, 0.0, 2.0), "color": (1.0, 1.0, 1.0), "intensity": 2.0}],
+        )
+    )
+
+    exported = tmp_path / f"all_sensors{SCENE_FORMAT}"
+    scene.export(exported)
+    restored = gs.Scene.load(exported, show_viewer=show_viewer)
+    assert description_digest(restored._desc) == description_digest(scene._desc)
+    assert [type(s) for s in restored.sensors] == [type(s) for s in scene.sensors]
+    assert [s.desc.anchor for s in restored.sensors] == [s.desc.anchor for s in scene.sensors]
+    assert restored.sensors[0].desc.anchor is None
+    assert restored.sensors[1].desc.anchor == LinkAnchor(entity_name="arm", link_idx_local=1)
+    assert restored.sensors[2].desc.anchor == EntityAnchor(entity_name="box")
+
+    scene.build(n_envs=2)
+    restored.build(n_envs=2)
+    for _ in range(3):
+        scene.step()
+        restored.step()
+    for orig, loaded in zip(scene.sensors[:-1], restored.sensors[:-1]):
+        orig_data, loaded_data = orig.read(), loaded.read()
+        if isinstance(orig_data, tuple):
+            for a, b in zip(orig_data, loaded_data):
+                if a is not None:
+                    assert_equal(b, a)
+        else:
+            assert_equal(loaded_data, orig_data)

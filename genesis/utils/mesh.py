@@ -79,6 +79,10 @@ WALL_THICKNESS_N_RAYS = 4096
 COLLISION_CAPSULE_COUNT = (16, 16)
 # Number of triangles per leaf of the bounding volume hierarchy used by 'cast_rays' and 'check_bvh_intersection'
 BVH_LEAF_SIZE = 4
+# Dihedral-angle norm bounds (||n1 + n2|| = 2 cos(theta / 2)) separating coplanar (<= 0.8 deg), smooth curved
+# (0.8 deg..46 deg), and sharp polyhedral (>= 46 deg) edges. Shared by curved-mesh SDF sizing and non-convex routing.
+CURVED_EDGE_NORM_LO = float(2.0 * np.cos(0.5 * np.radians(46.0)))
+CURVED_EDGE_NORM_HI = float(2.0 * np.cos(0.5 * np.radians(0.8)))
 
 
 def color_f32_to_u8(color) -> np.ndarray:
@@ -1128,6 +1132,69 @@ def get_wall_thickness(verts: np.ndarray, faces: np.ndarray, quantile: float, we
     return wall_thickness
 
 
+def get_curved_feature_radius(verts: np.ndarray, faces: np.ndarray, quantile: float = 0.25) -> float:
+    """Estimate the local radius of curvature of a curved triangle mesh as an area-weighted quantile over curved edges.
+
+    Meshes dominated by smooth curved edges (dihedral angle between 0.8 deg and 46 deg) return a finite radius, while
+    sharp polyhedral meshes return 'np.inf' since closest-triangle refinement handles their creases without a fine
+    signed distance field (SDF) grid. For each manifold curved edge of length 'e' shared by faces of areas 'A0' and
+    'A1' with dihedral angle 'theta', '((A0 + A1) / e) / theta' estimates the principal radius of curvature across the
+    edge, invariant to tessellation density and scaling linearly with the mesh.
+    """
+    n_verts = len(verts)
+    if n_verts == 0 or len(faces) == 0:
+        return np.inf
+
+    tri = verts[faces]
+    edges = np.roll(tri, -1, axis=1) - tri
+    cross = np.cross(edges[:, 0], -edges[:, 2])
+    area2 = np.linalg.norm(cross, axis=-1)
+    face_normals = np.divide(cross, area2[:, None], out=np.zeros_like(cross), where=area2[:, None] > 0.0)
+
+    faces_next = np.roll(faces, -1, axis=1)
+    edge_lo = np.minimum(faces, faces_next).reshape(-1)
+    edge_hi = np.maximum(faces, faces_next).reshape(-1)
+    edge_keys = edge_lo * np.int64(n_verts) + edge_hi
+    order = np.argsort(edge_keys)
+    keys_sorted = edge_keys[order]
+
+    # Isolate interior manifold edges (multiplicity == 2) without allocating a hash table
+    same_next = np.empty(len(keys_sorted), dtype=bool)
+    same_next[:-1] = keys_sorted[:-1] == keys_sorted[1:]
+    same_next[-1] = False
+    same_prev = np.empty(len(keys_sorted), dtype=bool)
+    same_prev[0] = False
+    same_prev[1:] = same_next[:-1]
+    next_same = np.empty(len(keys_sorted), dtype=bool)
+    next_same[:-1] = same_next[1:]
+    next_same[-1] = False
+    pair_starts = np.flatnonzero(same_next & ~same_prev & ~next_same)
+    if len(pair_starts) == 0:
+        return np.inf
+
+    i0 = order[pair_starts]
+    i1 = order[pair_starts + 1]
+    f0, f1 = i0 // 3, i1 // 3
+    ep_norm = np.linalg.norm(face_normals[f0] + face_normals[f1], axis=-1)
+    is_curved = (ep_norm > CURVED_EDGE_NORM_LO) & (ep_norm < CURVED_EDGE_NORM_HI)
+    is_sharp = ep_norm <= CURVED_EDGE_NORM_LO
+    if is_sharp.sum() > is_curved.sum() or not is_curved.any():
+        return np.inf
+
+    edge_len = np.linalg.norm(edges.reshape(-1, 3)[i0[is_curved]], axis=-1)
+    area_sum = 0.5 * (area2[f0[is_curved]] + area2[f1[is_curved]])
+    theta = 2.0 * np.arccos(np.clip(0.5 * ep_norm[is_curved], 0.0, 1.0))
+    is_valid = (edge_len > 0.0) & (area_sum > 0.0) & (theta > 0.0)
+    if not is_valid.any():
+        return np.inf
+
+    radii = (area_sum[is_valid] / edge_len[is_valid]) / theta[is_valid]
+    weights = area_sum[is_valid]
+    r_order = np.argsort(radii)
+    cdf = np.cumsum(weights[r_order]) / weights.sum()
+    return float(radii[r_order[min(int(np.searchsorted(cdf, quantile)), len(r_order) - 1)]])
+
+
 class AssetTextures(NamedTuple):
     """The textures an asset gives the maps of a mesh that a dynamic texture may fill, None where it gives none.
 
@@ -1745,6 +1812,54 @@ def _close_collision_mesh(mesh: "gs.Mesh", watertighten: int | None) -> "gs.Mesh
     )
 
 
+@nb.jit(nopython=True, cache=True)
+def _aabb_connected_components(aabb_mins: np.ndarray, aabb_maxs: np.ndarray, eps: float) -> np.ndarray:
+    """Return connected-component roots for axis-aligned bounding boxes overlapping within eps."""
+    n = aabb_mins.shape[0]
+    parent = np.arange(n, dtype=np.int32)
+    # Sweep along the axis with the largest spread so disjoint chains prune in O(n log n).
+    axis = 0
+    best_span = -1.0
+    for k in range(3):
+        span = np.max(aabb_maxs[:, k]) - np.min(aabb_mins[:, k])
+        if span > best_span:
+            best_span = span
+            axis = k
+    order = np.argsort(aabb_mins[:, axis])
+    for ii in range(n):
+        u = order[ii]
+        u_max_a = aabb_maxs[u, axis] + eps
+        for jj in range(ii + 1, n):
+            v = order[jj]
+            if aabb_mins[v, axis] > u_max_a:
+                break
+            overlaps = True
+            for k in range(3):
+                if aabb_mins[u, k] > aabb_maxs[v, k] + eps or aabb_mins[v, k] > aabb_maxs[u, k] + eps:
+                    overlaps = False
+                    break
+            if overlaps:
+                ru = u
+                while parent[ru] != ru:
+                    parent[ru] = parent[parent[ru]]
+                    ru = parent[ru]
+                rv = v
+                while parent[rv] != rv:
+                    parent[rv] = parent[parent[rv]]
+                    rv = parent[rv]
+                if ru != rv:
+                    if ru < rv:
+                        parent[rv] = ru
+                    else:
+                        parent[ru] = rv
+    for i in range(n):
+        r = i
+        while parent[r] != r:
+            r = parent[r]
+        parent[i] = r
+    return parent
+
+
 def _postprocess_collision_geoms_impl(
     g_infos,
     decimate,
@@ -1754,6 +1869,7 @@ def _postprocess_collision_geoms_impl(
     decompose_error_threshold,
     coacd_options,
     watertighten,
+    _allow_fusion=True,
 ):
     # Early return if there is no geometry to process
     if not g_infos:
@@ -1854,7 +1970,11 @@ def _postprocess_collision_geoms_impl(
     # terrains. On the nonconvex path, sub-groups are systematically fused unless watertightening is disabled; on the
     # convex path, only when one of their members requires decomposition.
     geoms_is_fused = [False] * len(g_infos)
-    if len(g_infos) > 1 and ((not convexify and watertighten is not None) or (not is_authored and must_decompose)):
+    if (
+        _allow_fusion
+        and len(g_infos) > 1
+        and ((not convexify and watertighten is not None) or (not is_authored and must_decompose))
+    ):
         fusion_groups: list[list[int]] = []
         for i, g_info in enumerate(g_infos):
             # Join the first existing sub-group with a matching collision group and contact params, else open a new one.
@@ -1881,6 +2001,35 @@ def _postprocess_collision_geoms_impl(
                     fusion_groups.append([i])
             else:
                 fusion_groups.append([i])
+
+        # On the convex path, split each contact-parameter sub-group into connected components of overlapping
+        # link-space bounding boxes before fusion. Fusing spatially disjoint geoms (such as separate static obstacles
+        # on worldbody) inflates the union bounding box that CoACD normalizes its concavity threshold against and
+        # starves its convex-hull budget, flattening concave features into convex hulls.
+        if convexify:
+            split_groups: list[list[int]] = []
+            for fusion_group in fusion_groups:
+                if len(fusion_group) == 1 or not any(geoms_must_decompose[i] for i in fusion_group):
+                    split_groups.append(fusion_group)
+                    continue
+                n_group = len(fusion_group)
+                aabb_mins = np.empty((n_group, 3))
+                aabb_maxs = np.empty((n_group, 3))
+                for k, i in enumerate(fusion_group):
+                    g_info = g_infos[i]
+                    verts_link = gu.transform_by_trans_quat(
+                        g_info["mesh"].verts,
+                        g_info.get("pos", gu.zero_pos()),
+                        g_info.get("quat", gu.identity_quat()),
+                    )
+                    aabb_mins[k] = verts_link.min(axis=0)
+                    aabb_maxs[k] = verts_link.max(axis=0)
+                roots = _aabb_connected_components(aabb_mins, aabb_maxs, gs.EPS)
+                components: dict[int, list[int]] = {}
+                for k, root in enumerate(roots.tolist()):
+                    components.setdefault(root, []).append(fusion_group[k])
+                split_groups.extend(components.values())
+            fusion_groups = split_groups
 
         fused_infos = []
         geoms_is_fused = []
@@ -1919,9 +2068,8 @@ def _postprocess_collision_geoms_impl(
             geoms_is_fused.append(True)
         g_infos = fused_infos
 
-        # A genuinely fused mesh (a sub-group of more than one geom) re-enters the pipeline so its convex hull /
-        # decomposition is recomputed on the union; requiring an actual merge stops infinite recursion once every
-        # sub-group is either a singleton or accurate enough to skip decomposition.
+        # A genuinely fused mesh re-enters the pipeline so its convex hull / decomposition is recomputed on the union,
+        # without re-running fusion across components whose union AABBs might now enclose a separate geom.
         if convexify and any(geoms_is_fused):
             return _postprocess_collision_geoms_impl(
                 g_infos,
@@ -1932,6 +2080,7 @@ def _postprocess_collision_geoms_impl(
                 decompose_error_threshold,
                 coacd_options,
                 watertighten,
+                _allow_fusion=False,
             )
 
     # Nonconvex: every mesh geom made of several parts, or not closed, becomes the surface of a solid, which the
@@ -3041,6 +3190,197 @@ def check_exr_compression(exr_path):
 
     exr_file.close()
     return exr_path
+
+
+# Sparse narrow-band SDF tile layout (6^3 interior centers per 8^3 padded tile) and coarse grid downsampling stride
+SDF_TILE_INNER = 6
+SDF_TILE_SIZE = SDF_TILE_INNER + 2
+SDF_TILE_VOL = SDF_TILE_SIZE**3
+SDF_COARSE_STRIDE = 4
+# Half-width of the full-resolution narrow band in units of the maximum voxel spacing
+SDF_NARROW_BAND_CELLS = 4.0
+
+
+@nb.jit(nopython=True, cache=True)
+def pack_sparse_bspline_grid(
+    values: np.ndarray, cell_size: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Prefilter an SDF grid and pack active narrow-band 8^3 tiles and a coarse far-field fallback grid.
+
+    Computes 3D interpolating quadratic B-spline coefficients via three separable tridiagonal solves, where every
+    interior node satisfies ``(1/8) c[i-1] + (6/8) c[i] + (1/8) c[i+1] = values[i]`` with ``c[0] = values[0]`` and
+    ``c[N-1] = values[N-1]``. Linear fields are reproduced identically and smooth fields achieve O(h^3) value accuracy
+    with a conservative C1 gradient.
+
+    Returns
+    -------
+    tile_idx : np.ndarray
+        Flat per-tile offset into ``tiles_coeff`` (in elements, multiple of ``SDF_TILE_VOL``), -1 outside the narrow
+        band with positive SDF, or -2 outside the narrow band deep inside the solid (negative SDF).
+    tiles_coeff : np.ndarray
+        Flattened quadratic B-spline coefficients of all active narrow-band 8^3 tiles.
+    tiles_min_coeff : np.ndarray
+        Minimum B-spline coefficient of each active tile, giving an exact lower bound on every B-spline evaluation in it.
+    coarse_val : np.ndarray
+        Flattened trilinearly sampled far-field grid at stride ``SDF_COARSE_STRIDE``.
+    """
+    res = np.array(values.shape)
+    tile_res = (res + SDF_TILE_INNER - 1) // SDF_TILE_INNER
+    coarse_res = np.maximum(2, (res - 1) // SDF_COARSE_STRIDE + 1)
+
+    # Trilinearly sample the grid onto a coarser far-field fallback spanning the exact same index range [0, R - 1]
+    c_max = int(np.max(coarse_res))
+    c_base = np.empty((3, c_max), dtype=np.int64)
+    c_frac = np.empty((3, c_max), dtype=np.float64)
+    for axis in range(3):
+        n_src, n_dst = res[axis], coarse_res[axis]
+        coords = np.linspace(0.0, n_src - 1, n_dst)
+        b = np.minimum(np.floor(coords).astype(np.int64), max(n_src - 2, 0))
+        c_base[axis, :n_dst] = b
+        c_frac[axis, :n_dst] = coords - b
+
+    coarse_val = np.empty(int(np.prod(coarse_res)), dtype=values.dtype)
+    i_out = 0
+    for ix in range(coarse_res[0]):
+        x0 = c_base[0, ix]
+        x1 = min(x0 + 1, res[0] - 1)
+        wx1 = c_frac[0, ix]
+        wx0 = 1.0 - wx1
+        for iy in range(coarse_res[1]):
+            y0 = c_base[1, iy]
+            y1 = min(y0 + 1, res[1] - 1)
+            wy1 = c_frac[1, iy]
+            wy0 = 1.0 - wy1
+            w00, w01, w10, w11 = wx0 * wy0, wx0 * wy1, wx1 * wy0, wx1 * wy1
+            for iz in range(coarse_res[2]):
+                z0 = c_base[2, iz]
+                z1 = min(z0 + 1, res[2] - 1)
+                wz1 = c_frac[2, iz]
+                v0 = (
+                    w00 * values[x0, y0, z0]
+                    + w01 * values[x0, y1, z0]
+                    + w10 * values[x1, y0, z0]
+                    + w11 * values[x1, y1, z0]
+                )
+                v1 = (
+                    w00 * values[x0, y0, z1]
+                    + w01 * values[x0, y1, z1]
+                    + w10 * values[x1, y0, z1]
+                    + w11 * values[x1, y1, z1]
+                )
+                coarse_val[i_out] = (1.0 - wz1) * v0 + wz1 * v1
+                i_out += 1
+
+    tile_idx = np.full(int(np.prod(tile_res)), -1, dtype=np.int32)
+    if np.any(res < 3):
+        return tile_idx, np.empty(0, dtype=values.dtype), np.empty(0, dtype=values.dtype), coarse_val
+
+    # Separable Toeplitz tridiagonal prefilter (1/8, 6/8, 1/8); one O(max_n) factorization serves all three axes
+    n_max = int(np.max(res))
+    c_prime = np.zeros(n_max, dtype=np.float64)
+    inv_denom = np.ones(n_max, dtype=np.float64)
+    for i in range(1, n_max - 1):
+        inv_d = 1.0 / (0.75 - 0.125 * c_prime[i - 1])
+        inv_denom[i] = inv_d
+        c_prime[i] = 0.125 * inv_d
+
+    coeff = values.astype(np.float64)
+    for ix in range(1, res[0] - 1):
+        inv_d = inv_denom[ix]
+        for iy in range(res[1]):
+            for iz in range(res[2]):
+                coeff[ix, iy, iz] = (coeff[ix, iy, iz] - 0.125 * coeff[ix - 1, iy, iz]) * inv_d
+    for ix in range(res[0] - 2, 0, -1):
+        cp = c_prime[ix]
+        for iy in range(res[1]):
+            for iz in range(res[2]):
+                coeff[ix, iy, iz] -= cp * coeff[ix + 1, iy, iz]
+
+    for ix in range(res[0]):
+        for iy in range(1, res[1] - 1):
+            inv_d = inv_denom[iy]
+            for iz in range(res[2]):
+                coeff[ix, iy, iz] = (coeff[ix, iy, iz] - 0.125 * coeff[ix, iy - 1, iz]) * inv_d
+        for iy in range(res[1] - 2, 0, -1):
+            cp = c_prime[iy]
+            for iz in range(res[2]):
+                coeff[ix, iy, iz] -= cp * coeff[ix, iy + 1, iz]
+
+    for ix in range(res[0]):
+        for iy in range(res[1]):
+            for iz in range(1, res[2] - 1):
+                coeff[ix, iy, iz] = (coeff[ix, iy, iz] - 0.125 * coeff[ix, iy, iz - 1]) * inv_denom[iz]
+            for iz in range(res[2] - 2, 0, -1):
+                coeff[ix, iy, iz] -= c_prime[iz] * coeff[ix, iy, iz + 1]
+
+    # Identify active narrow-band 8^3 tiles (6^3 interior + 1-voxel halo on each side, edge-clamped at grid bounds)
+    band = SDF_NARROW_BAND_CELLS * np.max(cell_size)
+    n_active = 0
+    for tx in range(tile_res[0]):
+        x_lo, x_hi = max(tx * SDF_TILE_INNER - 1, 0), min(tx * SDF_TILE_INNER + SDF_TILE_SIZE - 1, res[0])
+        for ty in range(tile_res[1]):
+            y_lo, y_hi = max(ty * SDF_TILE_INNER - 1, 0), min(ty * SDF_TILE_INNER + SDF_TILE_SIZE - 1, res[1])
+            for tz in range(tile_res[2]):
+                z_lo, z_hi = max(tz * SDF_TILE_INNER - 1, 0), min(tz * SDF_TILE_INNER + SDF_TILE_SIZE - 1, res[2])
+                is_active = False
+                has_neg = False
+                for gx in range(x_lo, x_hi):
+                    for gy in range(y_lo, y_hi):
+                        for gz in range(z_lo, z_hi):
+                            val_g = values[gx, gy, gz]
+                            if abs(val_g) <= band:
+                                is_active = True
+                                break
+                            if val_g < 0.0:
+                                has_neg = True
+                        if is_active:
+                            break
+                    if is_active:
+                        break
+                if is_active:
+                    tile_idx[(tx * tile_res[1] + ty) * tile_res[2] + tz] = n_active * SDF_TILE_VOL
+                    n_active += 1
+                elif has_neg:
+                    tile_idx[(tx * tile_res[1] + ty) * tile_res[2] + tz] = -2
+
+    # When the dense B-spline coefficient grid is no larger than the active 8^3 tiles (typical for <= 48^3 grids,
+    # where tile halos and 6-voxel padding bloat storage ~3x), store it directly so queries skip tile indirection and
+    # stay L1-resident. An empty tile_idx array signals dense layout to SDF.__init__.
+    if int(np.prod(res)) <= n_active * SDF_TILE_VOL:
+        return (
+            np.empty(0, dtype=np.int32),
+            coeff.astype(values.dtype).ravel(),
+            np.empty(0, dtype=values.dtype),
+            coarse_val,
+        )
+
+    tiles_coeff = np.empty(n_active * SDF_TILE_VOL, dtype=values.dtype)
+    tiles_min_coeff = np.empty(n_active, dtype=values.dtype)
+    for tx in range(tile_res[0]):
+        x_base = tx * SDF_TILE_INNER - 1
+        for ty in range(tile_res[1]):
+            y_base = ty * SDF_TILE_INNER - 1
+            for tz in range(tile_res[2]):
+                tile_base = tile_idx[(tx * tile_res[1] + ty) * tile_res[2] + tz]
+                if tile_base < 0:
+                    continue
+                z_base = tz * SDF_TILE_INNER - 1
+                tile_min = np.inf
+                i_local = tile_base
+                for lx in range(SDF_TILE_SIZE):
+                    gx = min(max(x_base + lx, 0), res[0] - 1)
+                    for ly in range(SDF_TILE_SIZE):
+                        gy = min(max(y_base + ly, 0), res[1] - 1)
+                        for lz in range(SDF_TILE_SIZE):
+                            gz = min(max(z_base + lz, 0), res[2] - 1)
+                            tiles_coeff[i_local] = coeff[gx, gy, gz]
+                            val = tiles_coeff[i_local]
+                            if val < tile_min:
+                                tile_min = val
+                            i_local += 1
+                tiles_min_coeff[tile_base // SDF_TILE_VOL] = tile_min
+
+    return tile_idx, tiles_coeff, tiles_min_coeff, coarse_val
 
 
 def sdf_grid_to_trimesh(sdf_val: np.ndarray, T_mesh_to_sdf: np.ndarray) -> trimesh.Trimesh:

@@ -2,7 +2,7 @@ import contextlib
 import os
 import weakref
 from collections.abc import Iterable, Iterator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import torch
@@ -203,10 +203,14 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
         return entity
 
     def add_sensor(self, sensor_options: "SensorOptions", anchor: "Entity | KinematicLink | None") -> "Sensor":
-        return self._sensor_manager.create_sensor(sensor_options, anchor)
+        sensor = self._sensor_manager.create_sensor(sensor_options, anchor)
+        self.scene._desc.sensors.append(sensor.desc)
+        return sensor
 
-    def read_sensors(self, envs_idx=None, entity_idx: int | None = None) -> "dict[int, torch.Tensor]":
-        """Read the sensors of an entity, or of the whole scene, as a tensor per sensor type (see gs.sensors.types).
+    def read_sensors(
+        self, envs_idx=None, entity_idx: int | None = None, is_ground_truth: bool = False
+    ) -> "dict[int, NamedTuple | torch.Tensor]":
+        """Read the sensors of an entity, or of the whole scene, as one structured value per sensor type.
 
         Parameters
         ----------
@@ -215,8 +219,12 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
         entity_idx : int | None
             The index of the entity whose sensors are read, -1 for the static sensors. Defaults to None, for every
             sensor of the scene.
+        is_ground_truth : bool
+            When True, return ground-truth readings instead of measured readings.
         """
-        return self._sensor_manager.read_sensors(entity_idx=entity_idx, envs_idx=envs_idx)
+        return self._sensor_manager.read_sensors(
+            entity_idx=entity_idx, envs_idx=envs_idx, is_ground_truth=is_ground_truth
+        )
 
     def add_force_field(self, force_field):
         for solver in self._solvers:
@@ -384,7 +392,7 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
         # The ndarrays of a solver are freed with its scene, whatever still references them, or else by 'qd.reset'.
         # They are gathered first, since 'data' reads the gradient of an array after yielding it, and once each, since
         # an array bound into another struct is yielded under both names (see nt_H in ConstraintState).
-        for system in self._active_systems:
+        for system in self.checkpoint_systems.values():
             if system.is_checkpointable:
                 arrays = {
                     id(item.array): item.array
@@ -406,12 +414,13 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
             if system.is_checkpointable:
                 system.set_state(state.solvers[type(system).__name__], envs_idx)
         assign_indexed_tensor(self._steps, indices_to_mask(envs_idx), 0)
+        self._sensor_manager.reset(envs_idx=envs_idx)
         self._restart(envs_idx)
         # The appearance the render context holds, such as the variant of DynamicVertices shown, goes back to its start
         self._render_context.reset(envs_idx)
 
     def _restart(self, envs_idx=None):
-        """Restart the coupler, the autograd graph of the rollout and the sensors."""
+        """Restart the coupler and the autograd graph of the rollout."""
         self._coupler.reset(envs_idx=envs_idx)
 
         # The adjoints of the state start from zero, and a new rollout of the autograd graph begins
@@ -424,20 +433,26 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
         # The cursor counts the substeps since the last restart, the clock of each environment being its step count
         self._cur_substep_global = 0
 
-        # reset sensors state
-        self._sensor_manager.reset(envs_idx=envs_idx)
         self._render_context.invalidate()
 
-    def data(self, kinds: frozenset[DataKind]) -> Iterator[DataItem]:
-        """Yield every item of the requested kinds that the simulator and its active systems hold.
+    @property
+    def checkpoint_systems(self) -> dict[str, "CheckpointMixin"]:
+        """Active solvers, coupler, and sensor arrays keyed by their checkpoint owner name."""
+        return {
+            **{type(system).__name__: system for system in self._active_systems},
+            **self._sensor_manager.arrays,
+        }
 
-        The items of the simulator are named under 'Simulator', those of a solver or the coupler under its class name.
+    def data(self, kinds: frozenset[DataKind]) -> Iterator[DataItem]:
+        """Yield every item of the requested kinds that the simulator, its active systems and its sensors hold.
+
+        The items of the simulator are named under 'Simulator', those of a solver or the coupler under its class name,
+        and those of a sensor array under the class name of the sensor type it owns.
         """
-        for item in iter_data(self, "steps", DataKind.STATE):
+        for item in iter_data(self, "steps", DataKind.STATE, envs_axis=0):
             if item.kind in kinds:
                 yield item._replace(name=f"Simulator.{item.name}")
-        for system in self._active_systems:
-            prefix = type(system).__name__
+        for prefix, system in self.checkpoint_systems.items():
             for item in system.data:
                 if isinstance(item, DataItem) and item.kind in kinds:
                     yield item._replace(name=f"{prefix}.{item.name}")
@@ -463,7 +478,7 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
         """Return a SimulatorCheckpoint of the simulation, for '__setstate__' to restore."""
         return SimulatorCheckpoint(
             steps=self._steps.clone(),
-            solvers={type(system).__name__: system.__getstate__() for system in self._active_systems},
+            solvers={name: system.__getstate__() for name, system in self.checkpoint_systems.items()},
             solvers_is_modified={
                 type(solver).__name__: solver.changelog.is_modified() for solver in self._active_solvers
             },
@@ -473,12 +488,12 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
         )
 
     def check_checkpoint(self, state: SimulatorCheckpoint) -> None:
-        """Raise unless a record holds the arrays of every active system as this simulation lays them out.
+        """Raise unless a record holds the arrays of every active system and sensor array as this simulation lays them out.
 
-        Every system checks its record before anything is touched, so a record from another scene leaves the simulation
-        as it was.
+        Every component checks its record before anything is touched, so a record from another scene leaves the
+        simulation as it was.
         """
-        systems = {type(system).__name__: system for system in self._active_systems}
+        systems = self.checkpoint_systems
         if set(state.solvers) != set(systems):
             gs.raise_exception(
                 f"The checkpoint holds {sorted(state.solvers)} where this scene simulates {sorted(systems)}."
@@ -491,17 +506,15 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
     def __setstate__(self, state: SimulatorCheckpoint) -> None:
         """Put the built simulation back in a state '__getstate__' read.
 
-        Everything around the state restarts as under a reset.
-
-        The clock of each environment comes back as recorded, since simulated time is state. The autograd graph of the
-        rollout, the gradients, the coupler and the sensors are restarted (see 'reset'): they describe the run that led
-        here.
+        The clock of each environment and every sensor array come back as recorded, since both are state. Everything
+        else around the state restarts as under a reset: the autograd graph of the rollout, the gradients and the
+        coupler describe the run that led here.
         """
-        # The record was checked against every solver by the scene (see 'Scene.__setstate__'). The restart precedes the
-        # state, whose gradients it would zero otherwise.
+        # The record was checked against every component by the scene (see 'Scene.__setstate__'). The restart precedes
+        # the state, whose gradients it would zero otherwise.
         self._restart()
-        for system in self._active_systems:
-            system.__setstate__(state.solvers[type(system).__name__])
+        for name, system in self.checkpoint_systems.items():
+            system.__setstate__(state.solvers[name])
         self._steps[:] = torch.as_tensor(state.steps, device=gs.device)
         for solver in self._active_solvers:
             name = type(solver).__name__
@@ -640,6 +653,8 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
         # The soft parts of the hybrid entities follow their rigid links once the soft particles left the grid
         if self._rigid_mpm_hybrid is not None:
             self._rigid_mpm_hybrid.update_soft_parts()
+        if self.rigid_solver.is_active:
+            self.rigid_solver.flush_external_wrenches()
         # The substep wrote the state of every solver and computed every array derived from it, which each solver
         # records at once (see 'ChangeLog.commit'). A solver whose arrays the others read within the substep commits as
         # soon as its own part is over as well (see 'RigidSolver.substep').

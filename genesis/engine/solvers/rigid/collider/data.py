@@ -2,7 +2,7 @@
 
 import quadrants as qd
 
-from genesis.engine.solvers.rigid.data import GEOMS, LINKS, VERTS
+from genesis.engine.solvers.rigid.data import GEOMS, LINKS
 from genesis.engine.state_change import StateChange
 from genesis.utils.data import ENVS, WORKERS, Config, Data, DataKind, Size, field
 
@@ -147,6 +147,14 @@ class NarrowphaseWorkQueue(Data, kind=DataKind.SCRATCH, shape=(BROAD_PAIRS * ENV
     n_pairs_claimed_batch: qd.Tensor = field(int, shape=(1,), labels=QUEUED_PASSES)
 
 
+# The pseudonormals, Morton-sorted vertex chunks, large-face index table, and pair flags of the non-convex narrowphase
+NONCONVEX = "nonconvex"
+NONCONVEX_VERTS = Size("nonconvex_verts")
+NONCONVEX_FACES = Size("nonconvex_faces")
+LARGE_FACES = Size("large_faces")
+VERT_CHUNKS = Size("vert_chunks")
+
+
 class ColliderState(Data, kind=DataKind.SCRATCH):
     """The collision detection state of each environment: broadphase buffers, contacts and their scratch."""
 
@@ -204,20 +212,33 @@ class ColliderState(Data, kind=DataKind.SCRATCH):
     # The position of each contact in the input of the cooperative contact sort, which orders the contacts the sort ties
     # (see func_sort_contacts_coop_per_env)
     contact_sort_input_idx: qd.Tensor = field(int, shape=(RAW_CONTACTS, ENVS), labels=COOP_SORT)
+    # Snapshot of n_contacts after the curved vertex pass so multi-split GPU face passes only scan completed contacts
+    n_contacts_curved_verts: qd.Tensor = field(int, shape=(ENVS,), labels=NONCONVEX)
 
 
-class VertsSpatialGrid(Data, kind=DataKind.CONSTANT):
-    """The uniform grid of the collision vertices of each geom in its frame, bounding a vertex scan."""
+class MeshPseudonormals(Data, kind=DataKind.CONSTANT):
+    """Precomputed pseudonormals, Morton-sorted vertex chunks, and large-face indices for non-convex pairs."""
 
-    # Per-geom 8x8x8 grid over collision verts in the local AABB: a permutation of vert indices sorted by grid
-    # cell (z fastest), the matching vert positions duplicated in that order for sequential streaming, and per-cell
-    # vert ranges (8^3 + 1 entries per geom), so a scan visits only the cells overlapping a query box. The cell
-    # mapping is anchored by geoms_origin / geoms_inv_cell_size in the geom frame.
-    verts_idx: qd.Tensor = field(int, shape=(VERTS,))
-    verts_pos: qd.Tensor = field((float, 3), shape=(VERTS,))
-    cells_vert_start: qd.Tensor = field(int, shape=(GEOMS * (8**3 + 1),))
-    geoms_origin: qd.Tensor = field((float, 3), shape=(GEOMS,))
-    geoms_inv_cell_size: qd.Tensor = field((float, 3), shape=(GEOMS,))
+    verts_pnormal: qd.Tensor = field((float, 3), shape=(NONCONVEX_VERTS,))
+    edges_pnormal: qd.Tensor = field((float, 3), shape=(NONCONVEX_FACES, 3))
+    # Offsets mapping global vertex/face indices into verts_pnormal and edges_pnormal for participating geoms
+    geoms_vert_pnormal_start: qd.Tensor = field(int, shape=(GEOMS,))
+    geoms_face_pnormal_start: qd.Tensor = field(int, shape=(GEOMS,))
+    # MESH_REFINE_MODE per geom
+    geoms_refine_mode: qd.Tensor = field(int, shape=(GEOMS,))
+    # Per-geom slice into large_faces_idx for faces whose centroid-to-furthest-vertex radius exceeds 5% of the geom's
+    # AABB diagonal (fewer than ~10 faces across the geom span, where interiors/edges can penetrate between vertices).
+    geoms_large_face_start: qd.Tensor = field(int, shape=(GEOMS,))
+    geoms_large_face_end: qd.Tensor = field(int, shape=(GEOMS,))
+    large_faces_idx: qd.Tensor = field(int, shape=(LARGE_FACES,))
+    # Morton-sorted vertex positions and pseudonormals stored as structure-of-arrays (3, NONCONVEX_VERTS) and grouped
+    # into 32-vertex spatial chunks for coalesced, culled curved vertex scanning (indexed by geoms_vert_pnormal_start).
+    curved_verts_pos: qd.Tensor = field(float, shape=(3, NONCONVEX_VERTS))
+    curved_verts_pnormal: qd.Tensor = field(float, shape=(3, NONCONVEX_VERTS))
+    vert_chunks_center: qd.Tensor = field((float, 3), shape=(VERT_CHUNKS,))
+    vert_chunks_radius: qd.Tensor = field(float, shape=(VERT_CHUNKS,))
+    geoms_vert_chunk_start: qd.Tensor = field(int, shape=(GEOMS,))
+    geoms_vert_chunk_end: qd.Tensor = field(int, shape=(GEOMS,))
 
 
 class ColliderConfig(Config):
@@ -424,19 +445,17 @@ class GJKConfig(Config):
     enable_contact_patch: bool
 
 
-VERTS_NEIGHBORS = Size("verts_neighbors")
 # The samples of the height field of the terrain
 TERRAIN_ROWS = Size("terrain_rows")
 TERRAIN_COLS = Size("terrain_cols")
 
 
 class ColliderInfo(Data, kind=DataKind.CONSTANT):
-    """The model of the collision detection: vertex adjacency, valid pairs, terrain, contact caps, tolerances."""
+    """The model of the collision detection: valid pairs, mesh pseudonormals, terrain, contact caps, tolerances."""
 
-    verts_neighbors_idx: qd.Tensor = field(int, shape=(VERTS_NEIGHBORS,))
-    verts_neighbor_start: qd.Tensor = field(int, shape=(VERTS,))
-    verts_n_neighbors: qd.Tensor = field(int, shape=(VERTS,))
-    verts_spatial_grid: VertsSpatialGrid
+    mesh_pseudonormals: MeshPseudonormals = field(labels=NONCONVEX)
+    # NONCONVEX_PAIR_FLAG bitmask per valid geom pair
+    valid_pairs_nonconvex_flags: qd.Tensor = field(int, shape=(VALID_GEOM_PAIRS,), labels=NONCONVEX)
     # Index of the pair of geoms (i_ga, i_gb) among the valid geom pairs, -1 for an invalid pair
     geom_pair_idx: qd.Tensor = field(int, shape=(GEOMS, GEOMS))
     # Index of the pair of links (i_la, i_lb) in valid_link_pairs_idx, -1 for a pair without a valid geom pair

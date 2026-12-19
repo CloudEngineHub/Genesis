@@ -38,6 +38,7 @@ from genesis.engine.render_context import (
     Shape,
     StaticMeshBatch,
 )
+from genesis.engine.sensors.base_sensor import SensorDescription
 from genesis.engine.states.solvers import SimState, SimulatorCheckpoint
 from genesis.options import (
     BaseCouplerOptions,
@@ -59,7 +60,7 @@ from genesis.options.entities import EntityT, get_default_surface, get_entity_sp
 from genesis.options.morphs import Morph
 from genesis.options.recorders import RecorderOptions, TrajectoryFile
 from genesis.options.renderers import RendererOptions
-from genesis.options.sensors.options import KinematicSensorOptionsMixin
+from genesis.options.sensors import KinematicSensorOptionsMixin, RaytracerCameraOptions
 from genesis.options.surfaces import Surface
 from genesis.recorders import RecorderManager
 from genesis.recorders.trajectory import Trajectory, save_checkpoint
@@ -91,14 +92,16 @@ STEP_RATE_LOG_INTERVAL = 0.05
 
 @dataclasses.dataclass
 class SceneDescription:
-    """Describe one scene as it was authored: the options it was created with, and every entity added to it.
+    """Describe one scene as it was authored: the options it was created with, and every entity and sensor added to it.
 
-    Each entity stands as its own description (see 'EntityDescription'), so a scene is created from this alone. A
-    scene created from one is built by whoever loads it, with the environment layout they ask for.
+    Each entity and sensor stands as its own description (see 'EntityDescription' and 'SensorDescription'), so a scene
+    is created from this alone. A scene created from one is built by whoever loads it, with the environment layout they
+    ask for.
     """
 
     options: SceneOptions
     entities: list[EntityDescription] = dataclasses.field(default_factory=list)
+    sensors: list[SensorDescription] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -701,11 +704,13 @@ class Scene(BuildableMixin, RBC):
         return sensor
 
     @gs.assert_built
-    def read_sensors(self, envs_idx=None, entity_idx: int | None = None) -> "dict[int, torch.Tensor]":
+    def read_sensors(
+        self, envs_idx=None, entity_idx: int | None = None, is_ground_truth: bool = False
+    ) -> "dict[int, NamedTuple | torch.Tensor]":
         """
-        Read every sensor in the scene, or every sensor attached to an entity, as a tensor per sensor class.
+        Read every sensor in the scene, or every sensor attached to an entity, as one structured value per sensor type.
 
-        Always returns a fresh tensor independent of the internal sensor storage; the caller is free to mutate the
+        Always returns fresh tensors independent of the internal sensor storage; the caller is free to mutate the
         result.
 
         Parameters
@@ -715,13 +720,17 @@ class Scene(BuildableMixin, RBC):
         entity_idx : int | None
             The index of the entity whose sensors are read, -1 for the static sensors. Defaults to None, for every
             sensor of the scene.
+        is_ground_truth : bool
+            When True, return ground-truth readings instead of measured readings.
 
         Returns
         -------
-        dict[type[Sensor], torch.Tensor]
-            For each sensor class present in the selection, a tensor of shape (B, [history,] cache_size).
+        dict[int, NamedTuple | torch.Tensor]
+            For each sensor type present in the selection (keyed by ``gs.sensors.types.<Name>``), its structured
+            ``DataT`` aggregate with shape ``([B,] [history,] count, *elem_shape)`` per field (omitting ``B`` when
+            ``n_envs == 0``).
         """
-        return self._sim.read_sensors(envs_idx, entity_idx)
+        return self._sim.read_sensors(envs_idx, entity_idx, is_ground_truth)
 
     @gs.assert_unbuilt
     def add_recorder(self, data_func: Callable, rec_options: "RecorderOptions") -> "Recorder":
@@ -1775,11 +1784,11 @@ class Scene(BuildableMixin, RBC):
         'export' leaves out.
         """
         # A scene holding what alters the simulation is rejected, since a file leaving it out would restore other
-        # physics. Everything else is left out with a warning: what observes or draws the simulation, and every
+        # physics. Everything else is left out with a warning: what draws the simulation outside sensors, and every
         # callback. Every solver holds the same force fields, so one solver names them all.
         rejected_kinds = Counter(type(emitter).__name__ for emitter in self._emitters)
         rejected_kinds.update(type(force_field).__name__ for force_field in self._sim.solvers[0]._added_force_fields)
-        omitted_kinds = Counter(type(sensor).__name__ for sensor in self.sensors)
+        omitted_kinds: Counter[str] = Counter()
         if self._visualizer is not None:
             omitted_kinds.update(type(camera).__name__ for camera in self._visualizer.cameras)
         if self._pre_step_callbacks:
@@ -1793,6 +1802,11 @@ class Scene(BuildableMixin, RBC):
         ]
         if isinstance(self.options.renderer, gs.renderers.RayTracer) and self.options.renderer.env_surface is not None:
             surfaces.append(self.options.renderer.env_surface)
+        surfaces += [
+            sensor.options.env_surface
+            for sensor in self.sensors
+            if isinstance(sensor.options, RaytracerCameraOptions) and sensor.options.env_surface is not None
+        ]
         omitted_kinds.update(name for surface in surfaces for name in pixel_less_textures(surface))
         # Visual vertices and dynamic textures set at runtime live in the render context, and a file carries what a
         # scene was authored from.
@@ -1834,8 +1848,7 @@ class Scene(BuildableMixin, RBC):
 
         Left out of the file, with a warning:
 
-        - a camera
-        - a sensor
+        - a camera added through the visualizer
         - a callback Genesis calls at every step
         - a texture read from an HDR or EXR file
         - the visual vertices an entity was given at runtime
@@ -1919,6 +1932,12 @@ class Scene(BuildableMixin, RBC):
         # replaces.
         for desc in described.entities:
             scene._sim.add_entity(desc=desc)
+        for sensor_desc in described.sensors:
+            anchor = None if sensor_desc.anchor is None else sensor_desc.anchor.resolve(scene)
+            with namespace(scene._namespace):
+                sensor = scene._sim.add_sensor(sensor_desc.options, anchor)
+            if sensor.entity is not None:
+                sensor.entity._sensors.append(sensor)
         return scene
 
     @gs.assert_built
@@ -1927,8 +1946,8 @@ class Scene(BuildableMixin, RBC):
 
         The description travels by reference and the arrays as copies made where they live (see 'Solver.__getstate__'),
         so a save and a restore within one process cost one copy on the device. Pickling a scene reads this record,
-        and unpickling creates and builds the scene, then restores the record. What a description leaves out is left
-        out of a copy the same way, and reported as 'export' reports it.
+        and unpickling creates and builds the scene, then restores the record, preserving sensors as well as solvers.
+        What a description leaves out is left out of a copy the same way, and reported as 'export' reports it.
 
         Returns
         -------
@@ -2043,9 +2062,9 @@ class Scene(BuildableMixin, RBC):
 
         The scene must be built from the description the state was read from, with the same environment layout, since
         the arrays written back are the ones that build allocates. A state from another layout is rejected, and a state
-        from another build by the names of the arrays that differ. Everything around the state restarts as under
-        'reset': the autograd graph of the rollout, the sensors and the recorders forget the run that led here, and the
-        visualizer redraws, the interactive viewer when a refresh is due.
+        from another build by the names of the arrays that differ. Sensors are restored as recorded, caches and rings
+        included. Everything else restarts as under 'reset': the autograd graph of the rollout and the recorders forget
+        the run that led here, and the visualizer redraws (the interactive viewer when a refresh is due).
 
         Parameters
         ----------

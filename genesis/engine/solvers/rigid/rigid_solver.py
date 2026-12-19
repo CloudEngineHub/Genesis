@@ -106,6 +106,7 @@ from .abd.accessor import (
     kernel_set_dofs_limit,
     kernel_set_dofs_position,
     kernel_set_dofs_stiffness,
+    kernel_set_dofs_vel_limit,
     kernel_set_drone_rpm,
     kernel_set_geoms_friction_ratio,
     kernel_set_global_sol_params,
@@ -186,6 +187,7 @@ from .constraint.solver import (
     func_resolve_post,
     solve_body,
 )
+from .planner import Planner
 from .render import VARIANTS, RigidRenderGeoms
 
 if TYPE_CHECKING:
@@ -345,12 +347,19 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
         self.collider = None
         self.island_state = None
         self.constraint_solver = None
+        self._planner: Planner | None = None
         # The writes outside the substeps that leave the sleeping trees without their mass matrix (see 'substep')
         self._hibernated_mass_mat_tracker = None
         # Whether any runtime equality constraint was written since the build or the last full reset (see 'set_state')
         self._dynamic_constraints_tracker = None
 
         self.qpos: qd.Tensor | qd.Field | qd.Ndarray | None = None
+
+    @property
+    def planner(self) -> Planner:
+        if self._planner is None:
+            self._planner = Planner(self)
+        return self._planner
 
     def add_entity(
         self,
@@ -513,6 +522,10 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                     "Invalid accelerations causing 'nan' or 'inf'. Please decrease Rigid simulation timestep, or check "
                     "the controls given to the dofs."
                 ),
+                RIGID_ERROR_CODE.OVERFLOW_PLANNER_EXCLUSIONS: lambda: (
+                    "Too many boundary-configuration contacts for the planner exclusion lists. The start or goal "
+                    "configuration is deeply entangled with the world."
+                ),
             },
         )
         self._refresh_invweight_and_meaninertia(force_update=False)
@@ -649,15 +662,15 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                 were otherwise, such as those a fixed link holds, which never sleeps.
                 """
                 for envs_idx, items in record.selections or ((None, None),):
-                    envs_idx_t = solver._sim.sanitize_envs_idx(envs_idx)
+                    envs_idx = solver._sim.sanitize_envs_idx(envs_idx)
                     for name, items_idx in items or (("links_idx", None),):
                         if name == "links_idx":
-                            links_idx_t = sanitize_index(
+                            links_idx = sanitize_index(
                                 items_idx, expected_size=-1, max_size=solver.n_links, dim=0, name=name
                             )
                             kernel_wake_up_entities_by_links(
-                                links_idx_t,
-                                envs_idx_t,
+                                links_idx,
+                                envs_idx,
                                 links_is_reached,
                                 solver.dyn_state,
                                 solver.island_state,
@@ -668,12 +681,10 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                             )
                         else:
                             n_items = solver.n_dofs if name == "dofs_idx" else solver.n_qs
-                            items_idx_t = sanitize_index(
-                                items_idx, expected_size=-1, max_size=n_items, dim=0, name=name
-                            )
+                            items_idx = sanitize_index(items_idx, expected_size=-1, max_size=n_items, dim=0, name=name)
                             kernel_wake_up_entities_by_items(
-                                items_idx_t,
-                                envs_idx_t,
+                                items_idx,
+                                envs_idx,
                                 solver.dyn_state,
                                 solver.island_state,
                                 solver.dyn_info,
@@ -1468,30 +1479,6 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                     # Still fallback to mean vertex position if no better option...
                     geoms_center.append(np.mean(geom.mesh.verts, axis=0))
 
-            # A geom is hollow when its own center lies in a cavity rather than inside its material (bowl, mug,
-            # nut), i.e. its own SDF is positive at its center. This is a static property of the collision
-            # geometry, precomputed here so the narrowphase never has to probe it at runtime. SPHERE/PLANE/TERRAIN
-            # SDFs are analytic and convex geoms enclose their own center, so neither is ever hollow and probing
-            # them would only force their SDF grid to be built.
-            geoms_is_hollow = []
-            for geom, center in zip(geoms, geoms_center):
-                is_hollow = False
-                if (
-                    geom.type not in (gs.GEOM_TYPE.SPHERE, gs.GEOM_TYPE.PLANE, gs.GEOM_TYPE.TERRAIN)
-                    and not geom.is_convex
-                ):
-                    sdf_grid = geom.desc.mesh.get_sdf_grid(geom.desc.sdf)
-                    grid_pos = sdf_grid.T_mesh_to_sdf[:3, :3] @ center + sdf_grid.T_mesh_to_sdf[:3, 3]
-                    cell = np.minimum(
-                        np.maximum(np.floor(grid_pos).astype(gs.np_int), 0), np.subtract(geom.desc.sdf.n_nodes, 2)
-                    )
-                    frac = grid_pos - cell
-                    corners = sdf_grid.value[cell[0] : cell[0] + 2, cell[1] : cell[1] + 2, cell[2] : cell[2] + 2]
-                    weights_x, weights_y, weights_z = ([1.0 - frac[i], frac[i]] for i in range(3))
-                    sd_center = np.einsum("i,j,k,ijk->", weights_x, weights_y, weights_z, corners)
-                    is_hollow = sd_center > gs.EPS
-                geoms_is_hollow.append(is_hollow)
-
             kernel_init_geom_fields(
                 np.array([geom.link.idx for geom in geoms], dtype=gs.np_int),
                 np.array([geom.vert_start for geom in geoms], dtype=gs.np_int),
@@ -1518,7 +1505,6 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                 np.array([geom.coup_friction for geom in geoms], dtype=gs.np_float),
                 np.array([geom.coup_restitution for geom in geoms], dtype=gs.np_float),
                 np.array([geom.is_fixed for geom in geoms], dtype=gs.np_bool),
-                np.array(geoms_is_hollow, dtype=gs.np_bool),
                 self.dyn_state,
                 self.dyn_info,
                 self.rigid_info,
@@ -1611,10 +1597,6 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
         enable_constraint = not self._disable_constraint
         is_noslip = self._options.noslip_iterations > 0
 
-        # The wrenches the other solvers summed exactly over the previous substep join the external wrench of the links
-        if self._is_external_wrench_exact:
-            kernel_flush_external_wrenches(self.dyn_state.links)
-
         # Coupling forces from the previous coupling phase may target hibernated links (see kernel_wake_up_coupled_links
         # in abd/misc.py). They exist when another solver is active, or when the IPC coupler couples rigid links with
         # its own bodies.
@@ -1641,8 +1623,8 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                 kernel_compute_smooth_qacc(self.dyn_state, self.dyn_info, self.rigid_info, self.rigid_config)
             else:
                 self._compute_constraint_force()
-            kernel_update_acc(self.dyn_state, self.dyn_info, self.rigid_info, self.rigid_config, is_backward=False)
             kernel_integrate(self.dyn_state, self.dyn_info, self.rigid_info, self.rigid_config, is_backward=False)
+            kernel_update_acc(self.dyn_state, self.dyn_info, self.rigid_info, self.rigid_config, is_backward=False)
             kernel_copy_next_to_state_clear_coupling(
                 self.dyn_state, self.dyn_info, self.rigid_info, self.rigid_config, self._errno
             )
@@ -1709,31 +1691,49 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             )
         self.changelog.commit()
 
-    # A detection finds contacts without solving their forces, which only a step does
-    @scoped_kind(
-        DataKind.SCRATCH,
-        attrgetter("collider.collider_state.contact_data.force"),
-        attrgetter("collider.collider_state.contact_data.torque"),
-    )
-    def _detect_collision(self):
-        self.collider.clear()
-        self.collider.detection()
+    def flush_external_wrenches(self):
+        # The wrenches the other solvers summed exactly over this substep join the external wrench of the links
+        if self._is_external_wrench_exact:
+            kernel_flush_external_wrenches(self.dyn_state.links)
 
-    def detect_collision(self, env_idx: int = 0) -> np.ndarray:
-        # TODO: support batching
-        self._detect_collision()
+    # An explicit detection computes current-pose contacts outside a step, leaving ChangeLog contacts and forces stale
+    # in the selected environments (while Collider tracks detected contact points for get_contacts).
+    @scoped_kind(DataKind.SCRATCH, attrgetter("collider.collider_state"))
+    def _detect_collision(self, envs_idx=None):
+        if self.collider._n_valid_geom_pairs == 0:
+            return
+        self.collider.detection(envs_idx, is_step=False)
 
-        collider_state = self.collider.collider_state
-        n_contacts = qd_to_numpy(collider_state.n_contacts, env_idx, keepdim=False, transpose=True)
-        collision_pairs = np.empty((n_contacts, 2), dtype=np.int32)
-        collision_pairs[:, 0] = qd_to_numpy(
-            collider_state.contact_data.geom_a_idx, env_idx, slice(0, n_contacts), keepdim=False, transpose=True
+    def detect_collision(self, envs_idx=None, is_padded: bool = False) -> torch.Tensor:
+        """Detect collisions in the selected environments and return the colliding geom pairs.
+
+        Runs collision detection on the selected environments at their current poses without stepping physics, leaving
+        unselected environments and their solved contact forces intact. Environments already detected at their current
+        pose are skipped.
+
+        Parameters
+        ----------
+        envs_idx : None | array_like, optional
+            The environments to detect and read, all of them if None. Defaults to None.
+        is_padded : bool, optional
+            Return tensors padded to a fixed capacity along the contact axis instead of trimmed to the live contact
+            count, with -1 in invalid slots. This avoids a device-to-host synchronization. Defaults to False.
+
+        Returns
+        -------
+        collision_pairs : torch.Tensor
+            Integer tensor of colliding ``(geom_a, geom_b)`` pairs with shape ``(n_contacts, 2)`` for non-parallelized
+            scenes or ``(n_envs, n_contacts, 2)`` for parallelized scenes, padded with -1 in unused slots.
+        """
+        if self.collider._n_valid_geom_pairs == 0:
+            if envs_idx is not None:
+                envs_idx = self._sim.sanitize_envs_idx(envs_idx)
+            shape = (0, 2) if self.n_envs == 0 else (self.n_envs if envs_idx is None else len(envs_idx), 0, 2)
+            return torch.full(shape, -1, dtype=gs.tc_int, device=gs.device)
+        contacts = self.collider.get_contacts(
+            as_tensor=True, to_torch=True, is_padded=is_padded, envs_idx=envs_idx, force_update=True, copy=None
         )
-        collision_pairs[:, 1] = qd_to_numpy(
-            collider_state.contact_data.geom_b_idx, env_idx, slice(0, n_contacts), keepdim=False, transpose=True
-        )
-
-        return collision_pairs
+        return torch.stack((contacts["geom_a"], contacts["geom_b"]), dim=-1)
 
     def _constraint_force_grad(self):
         """
@@ -2522,6 +2522,7 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             "damping",
             "frictionloss",
             "limit",
+            "vel_limit",
         }:
             mask = indices_to_mask(*((envs_idx, dofs_idx) if self._options.batch_dofs_info else (dofs_idx,)))
             if name == "kp":
@@ -2577,6 +2578,8 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             kernel_set_dofs_frictionloss(dofs_idx, envs_idx_, *tensor_list, self.dyn_info, self.rigid_config)
         elif name == "limit":
             kernel_set_dofs_limit(dofs_idx, envs_idx_, *tensor_list, self.dyn_info, self.rigid_config)
+        elif name == "vel_limit":
+            kernel_set_dofs_vel_limit(dofs_idx, envs_idx_, *tensor_list, self.dyn_info, self.rigid_config)
         elif name == "act_gain":
             kernel_set_dofs_act_gain(dofs_idx, envs_idx_, *tensor_list, self.dyn_info, self.rigid_config)
         elif name == "act_bias":
@@ -2613,6 +2616,9 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
 
     def set_dofs_limit(self, lower, upper, dofs_idx=None, envs_idx=None):
         self._set_dofs_info([lower, upper], dofs_idx, "limit", envs_idx)
+
+    def set_dofs_vel_limit(self, vel_limit, dofs_idx=None, envs_idx=None):
+        self._set_dofs_info([vel_limit], dofs_idx, "vel_limit", envs_idx)
 
     @mutates
     def set_dofs_position(self, position, dofs_idx=None, envs_idx=None):
@@ -2841,8 +2847,37 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
         return links_vel
 
     @guard_reads
-    def get_links_acc(self, links_idx=None, envs_idx=None, *, relative=False):
+    def get_links_acc(self, links_idx=None, envs_idx=None, *, relative=False, copy: bool | None = True):
         idx = links_idx if isinstance(links_idx, int) else slice(None)
+        is_relative = relative and not self._links_offset_pos_is_identity[idx].all()
+        # See 'KinematicSolver.get_links_vel'
+        if gs.use_zerocopy or self.is_recording:
+            if self.n_envs == 0 and envs_idx is not None:
+                gs.raise_exception("`envs_idx` is not supported for non-parallelized scene.")
+            if isinstance(envs_idx, (int, np.integer)) and not -self.n_envs <= envs_idx < self.n_envs:
+                gs.raise_exception(f"`envs_idx` out of range: {envs_idx} not in [{-self.n_envs}, {self.n_envs}).")
+            links_state = self.dyn_state.links
+            if not is_relative:
+                links_acc = self._read_data(links_state.acc_lin, envs_idx, links_idx, copy=copy)
+                return links_acc if links_acc is None or self.n_envs > 0 else links_acc[0]
+            values = self._read_data(
+                (links_state.acc_lin, links_state.cacc_ang, links_state.acc_quat, links_state.acc_cd_ang),
+                envs_idx,
+                links_idx,
+            )
+            if values is None:
+                return None
+            acc_lin, cacc_ang, acc_quat, acc_cd_ang = values
+            offset_pos = _select_links_offset(self._links_offset_pos, links_idx, envs_idx)
+            offset_quat = _select_links_offset(self._links_offset_quat, links_idx, envs_idx)
+            offset_shift = _offset_world_shift(offset_pos, offset_quat, acc_quat)
+            links_acc = (
+                acc_lin
+                - cacc_ang.cross(offset_shift, dim=-1)
+                - acc_cd_ang.cross(acc_cd_ang.cross(offset_shift, dim=-1), dim=-1)
+            )
+            return links_acc[0] if self.n_envs == 0 else links_acc
+
         links_acc, links_idx, envs_idx = self._sanitize_io_variables(
             None, links_idx, self.n_links, "links_idx", envs_idx, (3,)
         )
@@ -2855,7 +2890,7 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             self._links_offset_quat,
             self.dyn_state,
             self.rigid_config,
-            is_relative=relative and not self._links_offset_pos_is_identity[idx].all(),
+            is_relative=is_relative,
         )
         return links_acc
 
@@ -3281,8 +3316,8 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
     def _set_geoms_friction(self, values, geoms_idx, name):
         values_t = torch.as_tensor(values)
         if name == "friction":
-            if not ((values_t >= 1e-2) & (values_t <= 5.0)).all():
-                gs.raise_exception("`friction` must be in the range [1e-2, 5.0] for simulation stability.")
+            if not ((values_t >= 0.0) & (values_t <= 5.0)).all():
+                gs.raise_exception("`friction` must be in the range [0.0, 5.0] for simulation stability.")
             field = self.dyn_info.geoms.friction
         elif name == "friction_torsional":
             if not ((values_t >= 0.0) & torch.isfinite(values_t)).all():
@@ -3296,8 +3331,8 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             gs.raise_exception(f"Invalid `name` {name}.")
 
         if gs.use_zerocopy:
-            field_t = qd_to_torch(field, copy=False)
-            assign_indexed_tensor(field_t, indices_to_mask(geoms_idx), values)
+            field = qd_to_torch(field, copy=False)
+            assign_indexed_tensor(field, indices_to_mask(geoms_idx), values)
             if gs.backend == gs.metal:
                 torch.mps.synchronize()
             return
@@ -3502,8 +3537,8 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
     def clear_external_force(self):
         if gs.use_zerocopy:
             for cfrc_input in (self.dyn_state.links.cfrc_input_ang, self.dyn_state.links.cfrc_input_vel):
-                cfrc_input_t = qd_to_torch(cfrc_input, copy=False)
-                cfrc_input_t.zero_()
+                cfrc_input = qd_to_torch(cfrc_input, copy=False)
+                cfrc_input.zero_()
             if gs.backend == gs.metal:
                 torch.mps.synchronize()
             return
@@ -3612,15 +3647,15 @@ def kernel_step_1(
 def func_step_2(
     dyn_state: DynState, dyn_info: DynInfo, rigid_info: RigidInfo, rigid_config: qd.template(), errno: qd.Tensor
 ):
-    # Position, Velocity and Acceleration data must be consistent when computing links acceleration, otherwise it
-    # would not corresponds to anyting physical. There is no other way than doing this right before integration,
-    # because the acceleration at the end of the step is unknown for now as it may change discontinuous between
-    # before and after integration under the effect of external forces and constraints. This means that
-    # acceleration data will be shifted one timestep in the past, but there isn't really any way around.
-    # A substep whose launches are recorded for its backward pass runs these steps as one launch each (see
+    # Position, velocity and acceleration must belong to the same instant when computing link accelerations. Running
+    # func_update_acc after func_integrate and before func_copy_next_to_state uses the final integrated dofs.acc
+    # (including implicit damping and midpoint free-body updates) while link pose, velocity and tree COM still hold
+    # their pre-integration values. The accelerations therefore lag one substep behind the pose and velocity the step
+    # ends with, since the acceleration at the end of the step depends on forces and constraints not yet known. A
+    # substep whose launches are recorded for its backward pass runs these steps as one launch each (see
     # 'RigidSolver.substep').
-    func_update_acc(dyn_state, dyn_info, rigid_info, rigid_config, update_cacc=True, is_backward=False)
     func_integrate(dyn_state, dyn_info, rigid_info, rigid_config, is_backward=False)
+    func_update_acc(dyn_state, dyn_info, rigid_info, rigid_config, update_cacc=True, is_backward=False)
     func_copy_next_to_state(dyn_state, rigid_info, rigid_config, errno)
     func_clear_external_wrench(dyn_state, dyn_info, rigid_info, rigid_config)
     if qd.static(not rigid_config.enable_mujoco_compatibility):

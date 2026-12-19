@@ -20,11 +20,12 @@ import quadrants as qd
 import genesis as gs
 import genesis.utils.geom as gu
 import genesis.utils.mesh as mu
+from genesis.engine.bvh import PackedInstances, get_meshes_trees
 from genesis.engine.entities.rigid_entity.description import _balanced_variant_mapping
 from genesis.engine.entities.rigid_entity.rigid_entity import compute_forward_kinematics
 from genesis.engine.solvers.rigid.data import DynInfo, DynState, RigidInfo
-from genesis.engine.state_change import TrackedCache, no_read_guard, scoped_kind, untracked_launches
-from genesis.grad.bridge import register_custom_backward
+from genesis.engine.state_change import StateChange, TrackedCache, no_read_guard, scoped_kind, untracked_launches
+from genesis.grad.bridge import is_recording_launches, register_custom_backward
 from genesis.utils.data import ConfigItem, DataItem, DataKind, iter_data, opt_in
 from genesis.utils.misc import (
     assign_indexed_tensor,
@@ -39,7 +40,7 @@ from genesis.utils.sdf import SDF, SDFInfo
 
 from . import gjk, mpr, support_field
 from .broadphase import func_broad_phase
-from .constants import CCD_ALGORITHM_CODE
+from .constants import CCD_ALGORITHM_CODE, MESH_REFINE_MODE, NONCONVEX_PAIR_FLAG
 from .contact import (
     func_clamp_prune_contacts,
     func_clamp_prune_contacts_coop,
@@ -60,9 +61,9 @@ from .narrowphase import (
     func_narrowphase_convex_specializations,
     func_narrowphase_convex_vs_convex,
     func_narrowphase_multicontact,
-    func_narrowphase_nonconvex_vs_nonterrain,
     kernel_narrowphase_diff_convex_vs_convex,
 )
+from .nonconvex import func_narrowphase_nonconvex_vs_nonterrain
 from .support_field import SupportFieldInfo
 
 if TYPE_CHECKING:
@@ -70,6 +71,24 @@ if TYPE_CHECKING:
 
 # The fields of the contacts 'get_contacts' returns that follow the geometry and the model alone
 _CONTACT_POINT_KEYS = ("link_a", "link_b", "geom_a", "geom_b", "penetration", "position", "normal")
+
+
+class _NonconvexData(NamedTuple):
+    verts_pnormal: np.ndarray
+    edges_pnormal: np.ndarray
+    geoms_vert_pn_start: np.ndarray
+    geoms_face_pn_start: np.ndarray
+    geoms_refine_mode: np.ndarray
+    geoms_large_face_start: np.ndarray
+    geoms_large_face_end: np.ndarray
+    large_faces_idx: np.ndarray
+    curved_verts_pos: np.ndarray
+    curved_verts_pnormal: np.ndarray
+    vert_chunks_center: np.ndarray
+    vert_chunks_radius: np.ndarray
+    geoms_vert_chunk_start: np.ndarray
+    geoms_vert_chunk_end: np.ndarray
+    valid_pairs_flags: np.ndarray
 
 
 class _ContactsCache(NamedTuple):
@@ -143,6 +162,20 @@ class Collider:
 
         # Each narrowphase sub-component builds its own info
         self.sdf = SDF(rigid_solver)
+        if self.collider_config.has_nonconvex_nonterrain:
+            # Build BVH trees only for geoms that participate in at least one valid non-convex pair
+            faces_range = tuple(
+                (geom.face_start, geom.face_end) if self._nonconvex_geoms_mask[i_g] else (0, 0)
+                for i_g, geom in enumerate(rigid_solver.geoms)
+            )
+            self.meshes_trees = get_meshes_trees(
+                rigid_solver,
+                rigid_solver.dyn_info.verts.init_pos,
+                rigid_solver.dyn_info.faces.verts_idx,
+                faces_range,
+            )
+        else:
+            self.meshes_trees = PackedInstances(unused=True)
         self.mpr = mpr.MPR(rigid_solver)
         self.gjk = gjk.GJK(rigid_solver)
         self.support_field = support_field.SupportField(rigid_solver)
@@ -179,6 +212,14 @@ class Collider:
             _ContactsCache(_CONTACT_POINT_KEYS, TrackedCache(*contact_points_arrays)),
             _ContactsCache(contact_forces_keys, TrackedCache(*contact_forces_arrays)),
         )
+        # Environments whose contact points were computed by an explicit 'detect_collision' since their last geometry or
+        # model write, clear, or step. Kept apart from ChangeLog freshness, which tracks step-committed state alone.
+        self._is_all_detected = False
+        self._is_all_contacts_valid = False
+        self._detected_envs_mask: torch.Tensor | None = None
+        self._detected_contacts_cache: dict[tuple, dict[str, Any]] = {}
+        self._detected_tracker = rigid_solver.changelog.track(StateChange.GEOMETRY, StateChange.MODEL, n_contacts)
+        self._detected_tracker.pull()
         # The net contact force of every link (see 'get_links_net_contact_force'), which follows the forces of the
         # contacts and the links they pair
         self._links_net_contact_force_cache = TrackedCache(
@@ -283,7 +324,20 @@ class Collider:
         # it would be left out.
         self._geoms_link_idx = np.array([geom.link.idx for geom in self._solver.geoms], dtype=gs.np_int)
         self._geoms_type = np.array([geom.type for geom in self._solver.geoms])
+        self._geoms_is_convex = np.array([geom.is_convex for geom in self._solver.geoms], dtype=bool)
         self._links_n_geoms = np.bincount(self._geoms_link_idx, minlength=self._solver.n_links_)
+
+        self._nonconvex_geoms_mask = np.zeros((self._solver.n_geoms,), dtype=bool)
+        if len(self._valid_geom_pairs):
+            pairs_type = self._geoms_type[self._valid_geom_pairs]
+            pairs_convex = self._geoms_is_convex[self._valid_geom_pairs]
+            self._nonconvex_pair_mask = ~(pairs_convex[:, 0] & pairs_convex[:, 1]) & (
+                pairs_type != gs.GEOM_TYPE.TERRAIN
+            ).all(axis=1)
+            if self._nonconvex_pair_mask.any():
+                self._nonconvex_geoms_mask[self._valid_geom_pairs[self._nonconvex_pair_mask]] = True
+        else:
+            self._nonconvex_pair_mask = np.zeros((0,), dtype=bool)
 
         has_prunable_contacts = gs.use_ndarray or has_nonconvex_nonterrain or has_terrain
         if not has_prunable_contacts and len(self._valid_geom_pairs):
@@ -300,6 +354,8 @@ class Collider:
             gs.use_ndarray or self._solver._options.contact_pruning_tolerance is not None
         )
 
+        self._nonconvex_data = self._prepare_nonconvex_data() if has_nonconvex_nonterrain else None
+
         self.collider_config = ColliderConfig(
             n_gpu_cores=get_gpu_core_count(),
             has_terrain=has_terrain,
@@ -315,10 +371,6 @@ class Collider:
         )
 
     def _init_collision_fields(self) -> None:
-        # Pre-compute fields, as they are needed to initialize the collider state and info.
-        verts_neighbors, verts_neighbor_start, verts_n_neighbors = self._compute_verts_connectivity()
-        n_verts_neighbors = len(verts_neighbors)
-
         # The link pairs holding a valid geom pair, oriented with the link carrying the most geoms first, whose geoms
         # the broad phase spreads its work over (see func_broad_phase_geoms).
         valid_link_pairs, *_ = unique_rows(np.sort(self._geoms_link_idx[self._valid_geom_pairs], axis=1))
@@ -382,18 +434,24 @@ class Collider:
                 terrain_aabb_max = (terrain_hf_shape[0] * xy_scale, terrain_hf_shape[1] * xy_scale, terrain_hf.max())
                 break
 
+        nonconvex_data = self._nonconvex_data
+
         # Initialize [info], which stores every data that must be considered mutable from Quadrants's perspective,
         # i.e. unknown at compile time, but IMMUTABLE from Genesis scene's perspective after build.
         self.collider_info = ColliderInfo(
             sizes=dict(
                 geoms=self._solver.n_geoms,
                 links=self._solver.n_links,
-                verts=self._solver.n_verts,
-                verts_neighbors=n_verts_neighbors,
+                nonconvex_verts=len(nonconvex_data.verts_pnormal) if nonconvex_data is not None else 0,
+                nonconvex_faces=len(nonconvex_data.edges_pnormal) if nonconvex_data is not None else 0,
+                large_faces=len(nonconvex_data.large_faces_idx) if nonconvex_data is not None else 0,
+                vert_chunks=len(nonconvex_data.vert_chunks_center) if nonconvex_data is not None else 0,
+                valid_geom_pairs=self._n_valid_geom_pairs,
                 valid_link_pairs=n_valid_link_pairs,
                 terrain_rows=terrain_hf_shape[0],
                 terrain_cols=terrain_hf_shape[1],
             ),
+            unused=dict(nonconvex=not self.collider_config.has_nonconvex_nonterrain),
             values=dict(
                 max_raw_contacts=max_raw_contacts,
                 max_broad_pairs=max_broad_pairs,
@@ -431,8 +489,27 @@ class Collider:
             self.collider_info.links_aabb0_max.from_numpy(links_aabb0_max.astype(gs.np_float))
         if n_valid_link_pairs > 0:
             self.collider_info.valid_link_pairs_idx.from_numpy(valid_link_pairs)
-        self._init_verts_connectivity(verts_neighbors, verts_neighbor_start, verts_n_neighbors)
-        self._init_verts_spatial_grid()
+        if nonconvex_data is not None:
+            mesh_pn = self.collider_info.mesh_pseudonormals
+            mesh_pn.geoms_vert_pnormal_start.from_numpy(nonconvex_data.geoms_vert_pn_start)
+            mesh_pn.geoms_face_pnormal_start.from_numpy(nonconvex_data.geoms_face_pn_start)
+            mesh_pn.geoms_refine_mode.from_numpy(nonconvex_data.geoms_refine_mode)
+            mesh_pn.geoms_large_face_start.from_numpy(nonconvex_data.geoms_large_face_start)
+            mesh_pn.geoms_large_face_end.from_numpy(nonconvex_data.geoms_large_face_end)
+            mesh_pn.geoms_vert_chunk_start.from_numpy(nonconvex_data.geoms_vert_chunk_start)
+            mesh_pn.geoms_vert_chunk_end.from_numpy(nonconvex_data.geoms_vert_chunk_end)
+            if len(nonconvex_data.verts_pnormal) > 0:
+                mesh_pn.verts_pnormal.from_numpy(nonconvex_data.verts_pnormal)
+                mesh_pn.curved_verts_pos.from_numpy(nonconvex_data.curved_verts_pos)
+                mesh_pn.curved_verts_pnormal.from_numpy(nonconvex_data.curved_verts_pnormal)
+            if len(nonconvex_data.vert_chunks_center) > 0:
+                mesh_pn.vert_chunks_center.from_numpy(nonconvex_data.vert_chunks_center)
+                mesh_pn.vert_chunks_radius.from_numpy(nonconvex_data.vert_chunks_radius)
+            if len(nonconvex_data.edges_pnormal) > 0:
+                mesh_pn.edges_pnormal.from_numpy(nonconvex_data.edges_pnormal)
+            if len(nonconvex_data.large_faces_idx) > 0:
+                mesh_pn.large_faces_idx.from_numpy(nonconvex_data.large_faces_idx)
+            self.collider_info.valid_pairs_nonconvex_flags.from_numpy(nonconvex_data.valid_pairs_flags)
         self._init_terrain_state()
 
         # The cooperative kernel, a warp or a block of warps per env (see func_clamp_prune_contacts_coop), beats the
@@ -471,6 +548,7 @@ class Collider:
                 torsional_friction=not config.enable_torsional_friction,
                 # The cooperative kernel alone runs the cooperative sort (see func_clamp_prune_contacts_coop)
                 coop_sort=not self._is_coop_prune,
+                nonconvex=not self.collider_config.has_nonconvex_nonterrain,
             ),
             requires_grad=config.requires_grad,
         )
@@ -832,86 +910,236 @@ class Collider:
             large_contact_mask,
         )
 
-    def _compute_verts_connectivity(self):
-        """
-        Compute the vertex connectivity.
-        """
-        verts_neighbors = []
-        verts_neighbor_start = []
-        verts_n_neighbors = []
-        offset = 0
-        for geom in self._solver.geoms:
-            verts_neighbors.append(geom.vert_neighbors + geom.vert_start)
-            verts_neighbor_start.append(geom.vert_neighbor_start + offset)
-            verts_n_neighbors.append(geom.vert_n_neighbors)
-            offset = offset + len(geom.vert_neighbors)
+    def _prepare_nonconvex_data(self):
+        """Precompute pseudonormals, large-face indices, refine modes, and pair flags for non-convex collision."""
+        # Faces whose centroid-to-furthest-vertex radius exceeds 5% of the geom's AABB diagonal span enough distance
+        # that interiors or edges can penetrate between vertices, so curved pairs also test them with Frank-Wolfe.
+        large_face_diag_ratio = 0.05
+        # Exact LBVH refinement also activates on curved meshes when their SDF cells exceed 8% of the paired geom's
+        # AABB diagonal, preventing voxel-scale normal tilt on coarse grids.
+        coarse_sdf_diag_ratio = 0.08
 
-        if self._solver.n_verts > 0:
-            verts_neighbors = np.concatenate(verts_neighbors, dtype=gs.np_int)
-            verts_neighbor_start = np.concatenate(verts_neighbor_start, dtype=gs.np_int)
-            verts_n_neighbors = np.concatenate(verts_n_neighbors, dtype=gs.np_int)
+        geoms = self._solver.geoms
+        n_geoms = len(geoms)
+        geoms_vert_pn_start = np.zeros((n_geoms,), dtype=gs.np_int)
+        geoms_face_pn_start = np.zeros((n_geoms,), dtype=gs.np_int)
+        geoms_refine_mode = np.full((n_geoms,), MESH_REFINE_MODE.NONE, dtype=gs.np_int)
+        geoms_large_face_start = np.zeros((n_geoms,), dtype=gs.np_int)
+        geoms_large_face_end = np.zeros((n_geoms,), dtype=gs.np_int)
+        geoms_n_verts = np.zeros((n_geoms,), dtype=np.int64)
+        geoms_vmin = np.zeros((n_geoms, 3), dtype=np.float64)
+        geoms_vmax = np.zeros((n_geoms, 3), dtype=np.float64)
+        geoms_diag = np.zeros((n_geoms,), dtype=np.float64)
+        geoms_h_max = np.zeros((n_geoms,), dtype=np.float64)
 
-        return verts_neighbors, verts_neighbor_start, verts_n_neighbors
-
-    def _init_verts_spatial_grid(self):
-        """
-        Sort each geom's collision verts into a fixed 8x8x8 grid over its local AABB, as a permutation of vert
-        indices ordered by grid cell (z fastest) plus per-cell vert ranges.
-
-        The nonconvex narrowphase visits only the cells overlapping the other geom's pulled-back AABB, skipping far
-        verts wholesale. Binning uses the same single-precision cell mapping as the kernel side; that mapping is
-        monotone, so a vert inside a (padded) query box always lands inside the visited cell range.
-        """
-        if self._solver.n_verts == 0:
-            return
-        n_geoms = len(self._solver.geoms)
-        verts_idx = []
-        verts_pos = []
-        cells_vert_start = []
-        geoms_origin = np.zeros((n_geoms, 3), dtype=gs.np_float)
-        geoms_inv_cell_size = np.zeros((n_geoms, 3), dtype=gs.np_float)
-        offset_vert = 0
-        for i_g, geom in enumerate(self._solver.geoms):
-            verts = geom.init_verts.astype(gs.np_float)
-            if len(verts) == 0:
-                verts_idx.append(np.zeros(0, dtype=gs.np_int))
-                verts_pos.append(np.zeros((0, 3), dtype=gs.np_float))
-                cells_vert_start.append(np.full(8**3 + 1, offset_vert, dtype=gs.np_int))
+        verts_chunks = []
+        verts_geom_idx_chunks = []
+        faces_chunks = []
+        faces_geom_idx_chunks = []
+        faces_global_idx_chunks = []
+        v_offset = 0
+        f_offset = 0
+        for i_g, geom in enumerate(geoms):
+            if not self._nonconvex_geoms_mask[i_g]:
                 continue
-            origin = verts.min(axis=0)
-            extent = verts.max(axis=0) - origin
-            inv_cell_size = np.where(extent > 0.0, 8 / np.maximum(extent, gs.EPS), 0.0).astype(gs.np_float)
-            verts_cell = np.clip(np.floor((verts - origin) * inv_cell_size), 0, 7).astype(gs.np_int)
-            verts_cell_flat = (verts_cell[:, 0] * 8 + verts_cell[:, 1]) * 8 + verts_cell[:, 2]
-            order = np.argsort(verts_cell_flat, kind="stable")
-            verts_idx.append(order + geom.vert_start)
-            # The positions themselves are duplicated in spatial order: the scan streams them sequentially, where
-            # gathering through the permutation would defeat the prefetcher on the hot path.
-            verts_pos.append(verts[order])
-            counts = np.bincount(verts_cell_flat, minlength=8**3)
-            cells_vert_start.append(np.concatenate(([0], counts.cumsum())) + offset_vert)
-            geoms_origin[i_g] = origin
-            geoms_inv_cell_size[i_g] = inv_cell_size
-            offset_vert = offset_vert + len(verts)
+            geoms_vert_pn_start[i_g] = v_offset
+            geoms_face_pn_start[i_g] = f_offset
+            if geom.type == gs.GEOM_TYPE.MESH:
+                geoms_h_max[i_g] = max(geom.desc.sdf.cell_size)
+            verts_g = geom.init_verts.astype(np.float64, copy=False)
+            faces_g = geom.init_faces.astype(np.int64, copy=False)
+            if len(verts_g) > 0:
+                geoms_vmin[i_g] = verts_g.min(axis=0)
+                geoms_vmax[i_g] = verts_g.max(axis=0)
+                geoms_diag[i_g] = np.linalg.norm(geoms_vmax[i_g] - geoms_vmin[i_g])
+            if len(faces_g) > 0:
+                geoms_n_verts[i_g] = len(verts_g)
+                verts_chunks.append(verts_g)
+                verts_geom_idx_chunks.append(np.full(len(verts_g), i_g, dtype=np.int64))
+                faces_chunks.append(faces_g + v_offset)
+                faces_geom_idx_chunks.append(np.full(len(faces_g), i_g, dtype=np.int64))
+                faces_global_idx_chunks.append(np.arange(geom.face_start, geom.face_end, dtype=gs.np_int))
+                v_offset += len(verts_g)
+                f_offset += len(faces_g)
 
-        verts_spatial_grid = self.collider_info.verts_spatial_grid
-        verts_spatial_grid.verts_idx.from_numpy(np.concatenate(verts_idx, dtype=gs.np_int))
-        verts_spatial_grid.verts_pos.from_numpy(np.concatenate(verts_pos, dtype=gs.np_float))
-        verts_spatial_grid.cells_vert_start.from_numpy(np.concatenate(cells_vert_start, dtype=gs.np_int))
-        verts_spatial_grid.geoms_origin.from_numpy(geoms_origin)
-        verts_spatial_grid.geoms_inv_cell_size.from_numpy(geoms_inv_cell_size)
+        verts = np.concatenate(verts_chunks, axis=0)
+        verts_geom_idx = np.concatenate(verts_geom_idx_chunks)
+        faces = np.concatenate(faces_chunks, axis=0)
+        faces_geom_idx = np.concatenate(faces_geom_idx_chunks)
+        faces_global_idx = np.concatenate(faces_global_idx_chunks)
+        n_verts = len(verts)
+        n_faces = len(faces)
+
+        tri = verts[faces]
+        edges = np.roll(tri, -1, axis=1) - tri
+        cross = np.cross(edges[:, 0], -edges[:, 2])
+        cross_norm = np.linalg.norm(cross, axis=-1, keepdims=True)
+        face_normals = np.divide(cross, cross_norm, out=np.zeros_like(cross), where=cross_norm > 1e-12)
+
+        edge_norm = np.linalg.norm(edges, axis=-1, keepdims=True)
+        unit_edges = np.divide(edges, edge_norm, out=np.zeros_like(edges), where=edge_norm > 1e-12)
+        cos_ang = np.sum(unit_edges * (-np.roll(unit_edges, 1, axis=1)), axis=-1)
+        ang = np.arccos(np.clip(cos_ang, -1.0, 1.0))
+
+        verts_pnormal = np.zeros((n_verts, 3), dtype=np.float64)
+        np.add.at(verts_pnormal, faces.reshape(-1), (ang[..., None] * face_normals[:, None, :]).reshape(-1, 3))
+        vp_norm = np.linalg.norm(verts_pnormal, axis=-1, keepdims=True)
+        verts_pnormal = np.divide(verts_pnormal, vp_norm, out=np.zeros_like(verts_pnormal), where=vp_norm > 1e-12)
+
+        # Shared-edge pseudonormals (sum of incident unit face normals, normalized)
+        faces_next = np.roll(faces, -1, axis=1)
+        edge_lo = np.minimum(faces, faces_next).reshape(-1)
+        edge_hi = np.maximum(faces, faces_next).reshape(-1)
+        _, inv = np.unique(edge_lo * np.int64(n_verts) + edge_hi, return_inverse=True)
+        inv_faces = inv.reshape(n_faces, 3)
+        edges_sum = np.zeros((int(inv.max()) + 1, 3), dtype=np.float64)
+        np.add.at(edges_sum, inv, np.repeat(face_normals, 3, axis=0))
+        ep_norm = np.linalg.norm(edges_sum, axis=-1, keepdims=True)
+        edges_unit = np.divide(edges_sum, ep_norm, out=np.zeros_like(edges_sum), where=ep_norm > 1e-12)
+        edges_pnormal = edges_unit[inv_faces]
+
+        ep_norm_faces = ep_norm[inv_faces, 0]
+        is_curved_edge_mask = (ep_norm_faces > mu.CURVED_EDGE_NORM_LO) & (ep_norm_faces < mu.CURVED_EDGE_NORM_HI)
+        is_sharp_edge_mask = ep_norm_faces <= mu.CURVED_EDGE_NORM_LO
+        geoms_curved_edges = np.bincount(faces_geom_idx, weights=is_curved_edge_mask.sum(axis=1), minlength=n_geoms)
+        geoms_sharp_edges = np.bincount(faces_geom_idx, weights=is_sharp_edge_mask.sum(axis=1), minlength=n_geoms)
+        geoms_n_faces = np.bincount(faces_geom_idx, minlength=n_geoms)
+        # Watertight meshes whose non-coplanar edges are predominantly sharp creases (boxes, brackets, polygonal tubes)
+        # suffer B-spline corner rounding at those creases and always receive exact LBVH refinement and edge tracing.
+        is_watertight_mesh_mask = np.array(
+            [
+                self._nonconvex_geoms_mask[i_g]
+                and geom.type == gs.GEOM_TYPE.MESH
+                and geoms_n_faces[i_g] > 0
+                and geom.trimesh.is_watertight
+                for i_g, geom in enumerate(geoms)
+            ],
+            dtype=bool,
+        )
+        geoms_refine_mode[is_watertight_mesh_mask] = np.where(
+            geoms_sharp_edges[is_watertight_mesh_mask] > geoms_curved_edges[is_watertight_mesh_mask],
+            MESH_REFINE_MODE.FLAT,
+            MESH_REFINE_MODE.CURVED,
+        )
+
+        # Vectorized large-face selection across all participating geoms
+        tri_center = tri.mean(axis=1, keepdims=True)
+        tri_radius = np.linalg.norm(tri - tri_center, axis=-1).max(axis=1)
+        faces_diag = geoms_diag[faces_geom_idx]
+        is_large_face_mask = (faces_diag > 0.0) & (tri_radius > large_face_diag_ratio * faces_diag)
+        large_faces_idx = faces_global_idx[is_large_face_mask]
+        large_counts = np.bincount(faces_geom_idx[is_large_face_mask], minlength=n_geoms).astype(gs.np_int)
+        np.cumsum(large_counts, out=geoms_large_face_end)
+        geoms_large_face_start[1:] = geoms_large_face_end[:-1]
+
+        # Morton-sort vertices within each geom and pack into 32-vertex spatial chunks with bounding spheres so the
+        # curved vertex scan gets coalesced warp access, coherent SDF tile hits, and chunk-level sphere culling.
+        chunk_size = 32
+        vert_span = np.maximum(geoms_vmax[verts_geom_idx] - geoms_vmin[verts_geom_idx], gs.EPS)
+        morton_xyz = np.clip((verts - geoms_vmin[verts_geom_idx]) / vert_span * 1023.0, 0.0, 1023.0).astype(np.uint32)
+        morton_xyz = (morton_xyz | (morton_xyz << 16)) & np.uint32(0x030000FF)
+        morton_xyz = (morton_xyz | (morton_xyz << 8)) & np.uint32(0x0300F00F)
+        morton_xyz = (morton_xyz | (morton_xyz << 4)) & np.uint32(0x030C30C3)
+        morton_xyz = (morton_xyz | (morton_xyz << 2)) & np.uint32(0x09249249)
+        morton_codes = (morton_xyz[:, 0] << 2) | (morton_xyz[:, 1] << 1) | morton_xyz[:, 2]
+        morton_order = np.lexsort((morton_codes, verts_geom_idx))
+        curved_verts_pos = verts[morton_order]
+        curved_verts_pnormal = verts_pnormal[morton_order]
+
+        chunk_counts = ((geoms_n_verts + chunk_size - 1) // chunk_size).astype(gs.np_int)
+        geoms_vert_chunk_end = np.cumsum(chunk_counts, dtype=gs.np_int)
+        geoms_vert_chunk_start = np.zeros((n_geoms,), dtype=gs.np_int)
+        geoms_vert_chunk_start[1:] = geoms_vert_chunk_end[:-1]
+        n_chunks = int(geoms_vert_chunk_end[-1]) if n_geoms > 0 else 0
+        local_vert_idx = np.arange(n_verts, dtype=np.int64) - geoms_vert_pn_start[verts_geom_idx]
+        vert_chunk_idx = geoms_vert_chunk_start[verts_geom_idx] + (local_vert_idx // chunk_size)
+        chunks_min = np.full((n_chunks, 3), np.inf, dtype=np.float64)
+        chunks_max = np.full((n_chunks, 3), -np.inf, dtype=np.float64)
+        np.minimum.at(chunks_min, vert_chunk_idx, curved_verts_pos)
+        np.maximum.at(chunks_max, vert_chunk_idx, curved_verts_pos)
+        vert_chunks_center = 0.5 * (chunks_min + chunks_max)
+        vert_dist = np.linalg.norm(curved_verts_pos - vert_chunks_center[vert_chunk_idx], axis=-1)
+        vert_chunks_radius = np.zeros((n_chunks,), dtype=np.float64)
+        np.maximum.at(vert_chunks_radius, vert_chunk_idx, vert_dist)
+
+        # Precompute per-valid-geom-pair canonical order and refinement flags once at build time.
+        # Place the bounded side at i_ga: PLANE has infinite extent so it always goes to i_gb. For non-PLANE pairs
+        # the smaller-AABB side goes to i_ga (its verts are dense relative to the contact patch, while the larger
+        # side's scan wastes cycles on verts far from any contact). The ascending geom-type order is the tiebreaker so
+        # smooth primitives (SPHERE/ELLIPSOID/CAPSULE/CYLINDER) stay at i_ga, where contacts project onto their
+        # analytic surface.
+        smooth_types = (
+            gs.GEOM_TYPE.SPHERE,
+            gs.GEOM_TYPE.ELLIPSOID,
+            gs.GEOM_TYPE.CAPSULE,
+            gs.GEOM_TYPE.CYLINDER,
+        )
+        flat_types = (gs.GEOM_TYPE.PLANE, gs.GEOM_TYPE.BOX)
+        valid_pairs_flags = np.zeros((self._n_valid_geom_pairs,), dtype=gs.np_int)
+        if self._nonconvex_pair_mask.any():
+            pairs_sorted = np.sort(self._valid_geom_pairs[self._nonconvex_pair_mask], axis=1)
+            g0, g1 = pairs_sorted[:, 0], pairs_sorted[:, 1]
+            type_0, type_1 = self._geoms_type[g0], self._geoms_type[g1]
+            diag_0, diag_1 = geoms_diag[g0], geoms_diag[g1]
+            is_diag_equal_mask = np.isclose(diag_0, diag_1, atol=gs.EPS)
+            is_swap_mask = (type_0 == gs.GEOM_TYPE.PLANE) | (
+                (type_1 != gs.GEOM_TYPE.PLANE)
+                & (((diag_0 > diag_1) & ~is_diag_equal_mask) | (is_diag_equal_mask & (type_0 > type_1)))
+            )
+            ga = np.where(is_swap_mask, g1, g0)
+            gb = np.where(is_swap_mask, g0, g1)
+            type_a, type_b = self._geoms_type[ga], self._geoms_type[gb]
+            mode_a, mode_b = geoms_refine_mode[ga], geoms_refine_mode[gb]
+
+            is_flat_pair_mask = (np.isin(type_a, flat_types) | (mode_a == MESH_REFINE_MODE.FLAT)) & (
+                np.isin(type_b, flat_types) | (mode_b == MESH_REFINE_MODE.FLAT)
+            )
+            is_smooth_pair_mask = np.isin(type_a, smooth_types) | np.isin(type_b, smooth_types)
+            is_refine_b_mask = (type_b == gs.GEOM_TYPE.MESH) & (
+                (mode_b == MESH_REFINE_MODE.FLAT)
+                | ((mode_b == MESH_REFINE_MODE.CURVED) & (geoms_h_max[gb] > coarse_sdf_diag_ratio * geoms_diag[ga]))
+            )
+            is_refine_a_mask = (
+                (type_a == gs.GEOM_TYPE.MESH)
+                & (type_b != gs.GEOM_TYPE.PLANE)
+                & (
+                    (mode_a == MESH_REFINE_MODE.FLAT)
+                    | ((mode_a == MESH_REFINE_MODE.CURVED) & (geoms_h_max[ga] > coarse_sdf_diag_ratio * geoms_diag[gb]))
+                )
+            )
+            is_refined_mask = is_smooth_pair_mask | is_flat_pair_mask | is_refine_a_mask | is_refine_b_mask
+
+            flags = np.full(len(g0), NONCONVEX_PAIR_FLAG.IS_NONCONVEX, dtype=gs.np_int)
+            flags |= np.where(is_swap_mask, NONCONVEX_PAIR_FLAG.SWAP, 0)
+            flags |= np.where(is_refined_mask, NONCONVEX_PAIR_FLAG.IS_REFINED, 0)
+            flags |= np.where(is_refine_a_mask, NONCONVEX_PAIR_FLAG.REFINE_A, 0)
+            flags |= np.where(is_refine_b_mask, NONCONVEX_PAIR_FLAG.REFINE_B, 0)
+            flags |= np.where(is_flat_pair_mask, NONCONVEX_PAIR_FLAG.IS_FLAT_PAIR, 0)
+            valid_pairs_flags[self._nonconvex_pair_mask] = flags
+
+        return _NonconvexData(
+            verts_pnormal=verts_pnormal.astype(gs.np_float),
+            edges_pnormal=edges_pnormal.astype(gs.np_float),
+            geoms_vert_pn_start=geoms_vert_pn_start,
+            geoms_face_pn_start=geoms_face_pn_start,
+            geoms_refine_mode=geoms_refine_mode,
+            geoms_large_face_start=geoms_large_face_start,
+            geoms_large_face_end=geoms_large_face_end,
+            large_faces_idx=large_faces_idx,
+            curved_verts_pos=curved_verts_pos.T.astype(gs.np_float, order="C"),
+            curved_verts_pnormal=curved_verts_pnormal.T.astype(gs.np_float, order="C"),
+            vert_chunks_center=vert_chunks_center.astype(gs.np_float),
+            vert_chunks_radius=vert_chunks_radius.astype(gs.np_float),
+            geoms_vert_chunk_start=geoms_vert_chunk_start,
+            geoms_vert_chunk_end=geoms_vert_chunk_end,
+            valid_pairs_flags=valid_pairs_flags,
+        )
 
     def _init_geom_pair_idx(self, geom_pair_idx):
         if self._n_valid_geom_pairs == 0:
             self.collider_info.geom_pair_idx.fill(-1)
             return
         self.collider_info.geom_pair_idx.from_numpy(geom_pair_idx)
-
-    def _init_verts_connectivity(self, verts_neighbors, verts_neighbor_start, verts_n_neighbors):
-        if self._solver.n_verts > 0:
-            self.collider_info.verts_neighbors_idx.from_numpy(verts_neighbors)
-            self.collider_info.verts_neighbor_start.from_numpy(verts_neighbor_start)
-            self.collider_info.verts_n_neighbors.from_numpy(verts_n_neighbors)
 
     def _init_terrain_state(self):
         if self.collider_config.has_terrain:
@@ -997,9 +1225,54 @@ class Collider:
             reset_warm_start,
         )
 
-    def detection(self) -> None:
+    def detection(self, envs_idx=None, *, is_step: bool = True) -> None:
         # The step launches the same graph (see RigidSolver.substep).
-        kernel_detection(
+        envs_mask = None
+        was_all = True
+        is_all_covered = False
+        if not is_step:
+            prev_all_valid = self._is_all_contacts_valid
+            record = self._detected_tracker.pull()
+            if record is not None:
+                self._detected_contacts_cache.clear()
+                self._is_all_contacts_valid = False
+                if record.envs is None:
+                    self._is_all_detected = False
+                    self._detected_envs_mask = None
+                elif self._is_all_detected:
+                    self._is_all_detected = False
+                    self._detected_envs_mask = ~record.envs
+                elif self._detected_envs_mask is not None:
+                    self._detected_envs_mask = self._detected_envs_mask & ~record.envs
+            if self._is_all_detected and not is_recording_launches():
+                return
+            was_all = envs_idx is None or is_recording_launches() or self._solver.n_envs_ == 1
+            if was_all:
+                is_all_covered = True
+            else:
+                is_all_covered = (
+                    (
+                        prev_all_valid
+                        and (
+                            record is None
+                            or (
+                                record.selections is not None
+                                and all(sel.envs_idx is envs_idx for sel in record.selections)
+                            )
+                        )
+                    )
+                    or self._solver.changelog.is_fresh(self.collider_state.n_contacts)
+                    or self._solver.changelog.envs_stale(self.collider_state.n_contacts, excluded_selection=envs_idx)
+                    is envs_idx
+                )
+                if isinstance(envs_idx, torch.Tensor) and envs_idx.dtype == torch.bool:
+                    envs_mask = envs_idx.to(device=gs.device)
+                else:
+                    envs_mask = torch.zeros((self._solver.n_envs_,), dtype=torch.bool, device=gs.device)
+                    assign_indexed_tensor(envs_mask, (self._solver.sim.sanitize_envs_idx(envs_idx),), True)
+            if self._detected_envs_mask is not None and not is_recording_launches():
+                envs_mask = ~self._detected_envs_mask if was_all else envs_mask & ~self._detected_envs_mask
+        common_args = (
             self._solver.dyn_state,
             self.collider_state,
             self.mpr.mpr_state,
@@ -1016,6 +1289,7 @@ class Collider:
             self.gjk.gjk_info,
             self.support_field.support_field_info,
             self.sdf.sdf_info,
+            self.meshes_trees,
             self._solver.rigid_config,
             self.collider_config,
             self.gjk.gjk_config,
@@ -1024,6 +1298,25 @@ class Collider:
             self._is_coop_prune,
             self._solver._errno,
         )
+        if envs_mask is None:
+            kernel_detection(*common_args)
+        else:
+            if gs.backend == gs.metal:
+                torch.mps.synchronize()
+            kernel_masked_detection(envs_mask, *common_args)
+        if not is_step:
+            if was_all:
+                self._is_all_detected = True
+                self._is_all_contacts_valid = True
+                self._detected_envs_mask = None
+            else:
+                self._is_all_contacts_valid = self._is_all_contacts_valid or is_all_covered
+                if self._detected_envs_mask is None:
+                    self._detected_envs_mask = envs_mask
+                else:
+                    self._detected_envs_mask = self._detected_envs_mask | envs_mask
+            self._detected_contacts_cache.clear()
+            self._detected_tracker.pull()
 
     def get_contacts(
         self,
@@ -1032,38 +1325,76 @@ class Collider:
         keep_batch_dim: bool = False,
         is_padded: bool = False,
         envs_idx=None,
+        force_update: bool = False,
         *,
         copy: bool | None = True,
     ):
         """Return the contacts the latest step or detection found, None while they are stale in an environment read.
 
         The environments 'envs_idx' alone are read, all of them for None, in the order given along the batch dimension.
-        The contacts of the other environments may be stale. The forces alone are None after a change of the velocities
-        or a detection, until the next step.
+        The contacts of the other environments may be stale. When 'force_update' is True, collision detection runs on
+        the selected environments first, leaving unselected environments and their solved forces intact. The forces
+        alone are None after a change of the velocities or a detection, until the next step.
         """
-        envs_idx_t = self._solver.sim.sanitize_envs_idx(envs_idx)
+        is_partial = envs_idx is not None
+        envs_selection = envs_idx
+        envs_idx = self._solver.sim.sanitize_envs_idx(envs_idx)
+        if force_update and len(envs_idx) > 0:
+            self._solver._detect_collision(envs_selection)
+        if (record := self._detected_tracker.pull()) is not None:
+            self._detected_contacts_cache.clear()
+            self._is_all_contacts_valid = False
+            if record.envs is None:
+                self._is_all_detected = False
+                self._detected_envs_mask = None
+            elif self._is_all_detected:
+                self._is_all_detected = False
+                self._detected_envs_mask = ~record.envs
+            elif self._detected_envs_mask is not None:
+                self._detected_envs_mask = self._detected_envs_mask & ~record.envs
         layout = (as_tensor, to_torch, keep_batch_dim, is_padded)
         # Full reads cache per layout (except copy=True with is_padded, where gathering directly into fresh padded
         # buffers avoids caching and cloning full-capacity tensors). Partial reads gather only 'envs_idx' directly.
-        use_cache = envs_idx is None and not (bool(copy) and is_padded)
+        use_cache = not is_partial and not (bool(copy) and is_padded)
         n_contacts_sel = None
         width = None
         needs_metal_sync = False
         contacts_results = []
         for keys, cache in self._contacts_caches:
-            results = cache.get(envs_idx_t if envs_idx is not None else None)
+            if keys is _CONTACT_POINT_KEYS and (force_update or self._is_all_contacts_valid):
+                results = self._detected_contacts_cache if not is_partial and self._is_all_contacts_valid else {}
+            elif force_update and len(envs_idx) > 0:
+                results = None
+            else:
+                results = cache.get(envs_idx if is_partial else None)
+                if results is None and keys is _CONTACT_POINT_KEYS and self._detected_envs_mask is not None:
+                    envs_stale = self._solver.changelog.envs_stale(self.collider_state.n_contacts)
+                    if not is_partial:
+                        envs_remaining = ~self._detected_envs_mask
+                        if envs_stale is not None:
+                            envs_remaining = envs_remaining & envs_stale
+                        if not envs_remaining.any():
+                            results = self._detected_contacts_cache
+                    else:
+                        envs_remaining = torch.zeros((self._solver.n_envs_,), dtype=torch.bool, device=gs.device)
+                        assign_indexed_tensor(envs_remaining, (envs_idx,), True)
+                        envs_remaining &= ~self._detected_envs_mask
+                        if envs_stale is not None:
+                            envs_remaining &= envs_stale
+                        if not envs_remaining.any():
+                            results = {}
             if results is None:
                 contacts_results.append(None)
             elif not use_cache or layout not in results:
                 if width is None:
                     if is_padded:
                         width = self.collider_state.contact_sort_idx.shape[0]
-                    elif len(envs_idx_t) == 0:
+                    elif len(envs_idx) == 0:
                         width = 0
                     else:
                         with no_read_guard():
                             n_contacts_all = qd_to_torch(self.collider_state.n_contacts, copy=None)
-                        n_contacts_sel = n_contacts_all if envs_idx is None else n_contacts_all[envs_idx_t]
+                        n_contacts_sel = n_contacts_all[envs_idx] if is_partial else n_contacts_all
                         width = int(n_contacts_sel.max().item())
                 if n_contacts_sel is None and (
                     (is_padded and keys is _CONTACT_POINT_KEYS)
@@ -1071,9 +1402,9 @@ class Collider:
                 ):
                     with no_read_guard():
                         n_contacts_all = qd_to_torch(self.collider_state.n_contacts, copy=None)
-                    n_contacts_sel = n_contacts_all if envs_idx is None else n_contacts_all[envs_idx_t]
+                    n_contacts_sel = n_contacts_all[envs_idx] if is_partial else n_contacts_all
                 fields_data, launched = self._get_contacts_fields(
-                    keys, envs_idx, envs_idx_t, n_contacts_sel, width, *layout
+                    keys, is_partial, envs_idx, n_contacts_sel, width, *layout
                 )
                 needs_metal_sync = needs_metal_sync or launched
                 if use_cache:
@@ -1129,8 +1460,8 @@ class Collider:
     def _get_contacts_fields(
         self,
         keys: tuple[str, ...],
-        envs_idx,
-        envs_idx_t: torch.Tensor,
+        is_partial: bool,
+        envs_idx: torch.Tensor,
         n_contacts_sel: torch.Tensor | None,
         width: int,
         as_tensor: bool,
@@ -1139,7 +1470,7 @@ class Collider:
         is_padded: bool,
     ) -> tuple[dict[str, Any], bool]:
         n_envs = self._solver.n_envs
-        n_envs_sel = len(envs_idx_t)
+        n_envs_sel = len(envs_idx)
         launched = n_envs_sel > 0 and width > 0
 
         if keys is _CONTACT_POINT_KEYS:
@@ -1151,7 +1482,7 @@ class Collider:
                     torch.mps.synchronize()
                 with untracked_launches():
                     kernel_collider_get_contact_points(
-                        envs_idx_t, iout, penetration, vout, self.collider_state, self._solver.rigid_config
+                        envs_idx, iout, penetration, vout, self.collider_state, self._solver.rigid_config
                     )
             fields = (*iout.unbind(0), penetration, *vout.unbind(0))
         else:
@@ -1160,7 +1491,7 @@ class Collider:
                 if gs.backend == gs.metal:
                     torch.mps.synchronize()
                 with untracked_launches():
-                    kernel_collider_get_contact_forces(envs_idx_t, vout, self.collider_state, self._solver.rigid_config)
+                    kernel_collider_get_contact_forces(envs_idx, vout, self.collider_state, self._solver.rigid_config)
             fields = vout.unbind(0)
 
         if launched and not to_torch and gs.backend == gs.metal:
@@ -1183,7 +1514,7 @@ class Collider:
             contact_data[key] = data
 
         if is_padded and keys is _CONTACT_POINT_KEYS:
-            n_contacts_out = n_contacts_sel.clone() if envs_idx is None else n_contacts_sel
+            n_contacts_out = n_contacts_sel if is_partial else n_contacts_sel.clone()
             contact_data["n_contacts"] = n_contacts_out if to_torch else tensor_to_array(n_contacts_out)
 
         return contact_data, launched
@@ -1208,6 +1539,7 @@ class Collider:
 
 @qd.func
 def func_detection(
+    envs_mask: qd.template(),
     dyn_state: DynState,
     collider_state: ColliderState,
     mpr_state: MPRState,
@@ -1224,12 +1556,14 @@ def func_detection(
     gjk_info: GJKInfo,
     support_field_info: SupportFieldInfo,
     sdf_info: SDFInfo,
+    meshes_trees: PackedInstances,
     rigid_config: qd.template(),
     collider_config: qd.template(),
     gjk_config: qd.template(),
     has_valid_geom_pairs: qd.template(),
     split_narrowphase: qd.template(),
     coop_prune: qd.template(),
+    is_masked: qd.template(),
     errno: qd.Tensor,
 ):
     """Run the broad phase, the narrow phase and the contact pruning on the geom boxes of the forward kinematics.
@@ -1240,10 +1574,20 @@ def func_detection(
     """
     if qd.static(has_valid_geom_pairs):
         func_broad_phase(
-            dyn_state, collider_state, dyn_info, rigid_info, collider_info, rigid_config, collider_config, errno
+            envs_mask,
+            dyn_state,
+            collider_state,
+            dyn_info,
+            rigid_info,
+            collider_info,
+            rigid_config,
+            collider_config,
+            is_masked,
+            errno,
         )
         if qd.static(split_narrowphase):
             func_narrowphase_contact_0(
+                envs_mask,
                 dyn_state,
                 collider_state,
                 contact_0_mpr_state,
@@ -1256,6 +1600,7 @@ def func_detection(
                 support_field_info,
                 rigid_config,
                 collider_config,
+                is_masked,
                 errno,
             )
             func_narrowphase_multicontact(
@@ -1276,6 +1621,7 @@ def func_detection(
             )
         else:
             func_narrowphase_convex_vs_convex(
+                envs_mask=envs_mask,
                 dyn_state=dyn_state,
                 collider_state=collider_state,
                 mpr_state=mpr_state,
@@ -1290,10 +1636,12 @@ def func_detection(
                 rigid_config=rigid_config,
                 collider_config=collider_config,
                 gjk_config=gjk_config,
+                is_masked=is_masked,
                 errno=errno,
             )
         if qd.static(collider_config.has_convex_specialization):
             func_narrowphase_convex_specializations(
+                envs_mask,
                 dyn_state,
                 collider_state,
                 dyn_info,
@@ -1301,10 +1649,12 @@ def func_detection(
                 collider_info,
                 rigid_config,
                 collider_config,
+                is_masked,
                 errno,
             )
         if qd.static(collider_config.has_terrain):
             func_narrowphase_any_vs_terrain(
+                envs_mask,
                 dyn_state,
                 collider_state,
                 multicontact_mpr_state,
@@ -1315,27 +1665,48 @@ def func_detection(
                 support_field_info,
                 rigid_config,
                 collider_config,
+                is_masked,
                 errno,
             )
         if qd.static(collider_config.has_nonconvex_nonterrain):
             func_narrowphase_nonconvex_vs_nonterrain(
+                envs_mask,
                 dyn_state,
                 collider_state,
                 dyn_info,
                 rigid_info,
                 collider_info,
                 sdf_info,
+                meshes_trees,
                 rigid_config,
                 collider_config,
+                is_masked,
                 errno,
             )
         if qd.static(coop_prune):
             func_clamp_prune_contacts_coop(
-                dyn_state, collider_state, dyn_info, rigid_info, collider_info, rigid_config, collider_config, errno
+                envs_mask,
+                dyn_state,
+                collider_state,
+                dyn_info,
+                rigid_info,
+                collider_info,
+                rigid_config,
+                collider_config,
+                is_masked,
+                errno,
             )
         else:
             func_clamp_prune_contacts(
-                dyn_state, collider_state, rigid_info, collider_info, rigid_config, collider_config, errno
+                envs_mask,
+                dyn_state,
+                collider_state,
+                rigid_info,
+                collider_info,
+                rigid_config,
+                collider_config,
+                is_masked,
+                errno,
             )
 
 
@@ -1396,6 +1767,7 @@ def kernel_detection(
     gjk_info: GJKInfo,
     support_field_info: SupportFieldInfo,
     sdf_info: SDFInfo,
+    meshes_trees: PackedInstances,
     rigid_config: qd.template(),
     collider_config: qd.template(),
     gjk_config: qd.template(),
@@ -1406,6 +1778,7 @@ def kernel_detection(
 ):
     """Detect the collisions of every environment, captured as one graph."""
     func_detection(
+        envs_mask=None,
         dyn_state=dyn_state,
         collider_state=collider_state,
         mpr_state=mpr_state,
@@ -1422,11 +1795,72 @@ def kernel_detection(
         gjk_info=gjk_info,
         support_field_info=support_field_info,
         sdf_info=sdf_info,
+        meshes_trees=meshes_trees,
         rigid_config=rigid_config,
         collider_config=collider_config,
         gjk_config=gjk_config,
         has_valid_geom_pairs=has_valid_geom_pairs,
         split_narrowphase=split_narrowphase,
         coop_prune=coop_prune,
+        is_masked=False,
+        errno=errno,
+    )
+
+
+@qd.kernel(graph=True, fastcache=True)
+def kernel_masked_detection(
+    envs_mask: qd.types.ndarray(),
+    dyn_state: DynState,
+    collider_state: ColliderState,
+    mpr_state: MPRState,
+    gjk_state: GJKState,
+    diff_contact_input: DiffContactInput,
+    contact_0_mpr_state: MPRState,
+    contact_0_gjk_state: GJKState,
+    multicontact_mpr_state: MPRState,
+    multicontact_gjk_state: GJKState,
+    dyn_info: DynInfo,
+    rigid_info: RigidInfo,
+    collider_info: ColliderInfo,
+    mpr_info: MPRInfo,
+    gjk_info: GJKInfo,
+    support_field_info: SupportFieldInfo,
+    sdf_info: SDFInfo,
+    meshes_trees: PackedInstances,
+    rigid_config: qd.template(),
+    collider_config: qd.template(),
+    gjk_config: qd.template(),
+    has_valid_geom_pairs: qd.template(),
+    split_narrowphase: qd.template(),
+    coop_prune: qd.template(),
+    errno: qd.Tensor,
+):
+    """Detect the collisions of the environments selected by a boolean mask, captured as one graph."""
+    func_detection(
+        envs_mask=envs_mask,
+        dyn_state=dyn_state,
+        collider_state=collider_state,
+        mpr_state=mpr_state,
+        gjk_state=gjk_state,
+        diff_contact_input=diff_contact_input,
+        contact_0_mpr_state=contact_0_mpr_state,
+        contact_0_gjk_state=contact_0_gjk_state,
+        multicontact_mpr_state=multicontact_mpr_state,
+        multicontact_gjk_state=multicontact_gjk_state,
+        dyn_info=dyn_info,
+        rigid_info=rigid_info,
+        collider_info=collider_info,
+        mpr_info=mpr_info,
+        gjk_info=gjk_info,
+        support_field_info=support_field_info,
+        sdf_info=sdf_info,
+        meshes_trees=meshes_trees,
+        rigid_config=rigid_config,
+        collider_config=collider_config,
+        gjk_config=gjk_config,
+        has_valid_geom_pairs=has_valid_geom_pairs,
+        split_narrowphase=split_narrowphase,
+        coop_prune=coop_prune,
+        is_masked=True,
         errno=errno,
     )
