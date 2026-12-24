@@ -21,7 +21,7 @@ from genesis.options.sensors import (
 )
 from genesis.typing import IndexType
 from genesis.utils.data import ENVS, ConfigItem, Data, DataItem, DataKind, Size, eoa, field, iter_data
-from genesis.utils.misc import indices_to_mask, qd_from_torch, qd_to_torch, tensor_to_array
+from genesis.utils.misc import indices_to_mask, qd_from_torch, qd_to_torch, rfftn, tensor_to_array
 from genesis.utils.point_cloud import sample_mesh_point_cloud
 from genesis.utils.raycast_qd import CandidateGeoms, ClosestQuery, func_sphere_intersects_aabb
 from genesis.utils.sdf import SDFInfo
@@ -987,7 +987,7 @@ def _precompute_hydroshear_dilate_kernel_fft(
     g = torch.exp(torch.tensor(-lambda_d, dtype=dtype, device=device) * r2)
     if compressibility >= 1.0:
         k = torch.stack((uu * g, vv * g, g), dim=0)
-        return torch.fft.rfft2(torch.fft.ifftshift(k, dim=(-2, -1)))
+        return rfftn(torch.fft.ifftshift(k, dim=(-2, -1)), ndim=2)
 
     if elastomer_thickness > 0.0:
         kv1 = 2.0 * math.pi * torch.fft.fftfreq(fft_n[0], d=grid_spacing[1], dtype=dtype, device=device)
@@ -1008,15 +1008,15 @@ def _precompute_hydroshear_dilate_kernel_fft(
     else:
         eps_reg = dilation_reg if dilation_reg > 0.0 else 0.5 * (grid_spacing[0] + grid_spacing[1])
         inv = 1.0 / (r2 + eps_reg**2)
-        sp = torch.fft.rfft2(torch.fft.ifftshift(torch.stack((uu * inv, vv * inv), dim=0), dim=(-2, -1)))
+        sp = rfftn(torch.fft.ifftshift(torch.stack((uu * inv, vv * inv), dim=0), dim=(-2, -1)), ndim=2)
         gu_hat, gv_hat = sp[0], sp[1]
         norm_i = 1.0 / (2.0 * eps_reg)  # peak of r/(r^2+eps^2) at r=eps_reg
 
-    kn_hat = torch.fft.rfft2(torch.fft.ifftshift(g, dim=(-2, -1)))
+    kn_hat = rfftn(torch.fft.ifftshift(g, dim=(-2, -1)), ndim=2)
     if compressibility <= 0.0:
         ku_hat, kv_hat = gu_hat, gv_hat
     else:
-        loc = torch.fft.rfft2(torch.fft.ifftshift(torch.stack((uu * g, vv * g), dim=0), dim=(-2, -1)))
+        loc = rfftn(torch.fft.ifftshift(torch.stack((uu * g, vv * g), dim=0), dim=(-2, -1)), ndim=2)
         norm_g = math.exp(-0.5) / math.sqrt(2.0 * lambda_d)  # 1/sqrt(e) is the peak of r*exp(-lambda_d r^2)
         c = compressibility
         ku_hat = c * loc[0] / norm_g + (1.0 - c) * gu_hat / norm_i
@@ -1413,10 +1413,10 @@ def _elastomer_taxel_grid_fft_dilate(
     Elastomer marker dilation via 2D FFT in the validated probe tangent basis.
 
     All grid sensors share the global FFT size (last two dims of ``grid_fft_buffer``); their kernels are stacked into
-    ``grid_fft_kernels_stacked`` of shape ``(n_grid, 3, fft_ny, fft_nx // 2 + 1)``. The four heavy FFTs (fft of H,
-    fft of H**normal_exponent, ifft for Ku/Kv/Kn) thus run as batched ops over the grid-sensor axis, dropping launches
-    from ``4 * n_grid`` to 4. Grid axes are ``(ny, nx)`` row-major throughout (matching the probe flat index
-    ``iy * nx + ix``), accumulating directly into ``output[:, p0:p1, :]`` of shape ``(B, total_n_probes, 3)``.
+    ``grid_fft_kernels_stacked`` of shape ``(n_grid, 3, fft_ny, fft_nx // 2 + 1)``. Both forward transforms and
+    all three inverse transforms run over the whole batch of sensors. Grid axes are ``(ny, nx)`` row-major throughout,
+    matching the probe flat index ``iy * nx + ix``. Contributions accumulate directly into ``output[:, p0:p1, :]``
+    of shape ``(B, total_n_probes, 3)``.
     """
     if len(grid_fft_meta) == 0:
         return
@@ -1431,11 +1431,11 @@ def _elastomer_taxel_grid_fft_dilate(
 
     # 2) Batched real FFTs across (B, n_grid). Inputs are real so ``rfft2`` (half spectrum) is ~2x cheaper than the
     # full complex ``fft2``. Kernels broadcast over B when multiplying.
-    H_fft = torch.fft.rfft2(grid_fft_buffer)
+    H_fft = rfftn(grid_fft_buffer, ndim=2)
     # The normal channel follows depth ** normal_exponent, so it convolves the per-grid powered depth field;
     # the tangential (u, v) channels stay linear in depth and convolve the raw field H.
     exps = normal_exponent[grid_fft_sensors_idx].reshape(1, -1, 1, 1)
-    Hp_fft = torch.fft.rfft2(grid_fft_buffer.pow(exps))
+    Hp_fft = rfftn(grid_fft_buffer.pow(exps), ndim=2)
     Ku_all = grid_fft_kernels_stacked[:, 0]  # (n_grid, fft_ny, fft_nx // 2 + 1) complex
     Kv_all = grid_fft_kernels_stacked[:, 1]
     Kn_all = grid_fft_kernels_stacked[:, 2]
