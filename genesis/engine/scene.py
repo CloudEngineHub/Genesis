@@ -22,8 +22,10 @@ import genesis as gs
 import genesis.utils.geom as gu
 import genesis.utils.mesh as mu
 from genesis.engine.entities.base_entity import Entity, EntityDescription
+from genesis.engine.entities.particle_entity import ParticleEntity
 from genesis.engine.entities.rigid_entity import KinematicEntity
 from genesis.engine.force_fields import ForceField
+from genesis.engine.light import Light, LightDescription, Lights, build_lights
 from genesis.engine.materials.base import Material
 from genesis.engine.render_context import (
     ArrayRef,
@@ -39,6 +41,7 @@ from genesis.engine.render_context import (
     StaticMeshBatch,
 )
 from genesis.engine.sensors.base_sensor import SensorDescription
+from genesis.engine.state_change import StateChange
 from genesis.engine.states.solvers import SimState, SimulatorCheckpoint
 from genesis.options import (
     BaseCouplerOptions,
@@ -57,6 +60,7 @@ from genesis.options import (
     VisOptions,
 )
 from genesis.options.entities import EntityT, get_default_surface, get_entity_spec
+from genesis.options.lights import DEFAULT_LIGHT, LightOptions
 from genesis.options.morphs import Morph
 from genesis.options.recorders import RecorderOptions, TrajectoryFile
 from genesis.options.renderers import RendererOptions
@@ -65,10 +69,10 @@ from genesis.options.surfaces import Surface
 from genesis.recorders import RecorderManager
 from genesis.recorders.trajectory import Trajectory, save_checkpoint
 from genesis.repr_base import RBC
-from genesis.typing import IndexType
+from genesis.typing import IndexType, UnitIntervalVec4Type
 from genesis.utils import serialization
 from genesis.utils.data import Namespace, namespace
-from genesis.utils.misc import BuildableMixin, tensor_to_array
+from genesis.utils.misc import BuildableMixin, indices_to_mask, sanitize_index, tensor_to_array
 from genesis.utils.serialization import ARRAY_MEMBER, MANIFEST_NAME, pixel_less_textures
 from genesis.utils.tools import RunningMean
 from genesis.utils.warnings import warn_once
@@ -92,16 +96,17 @@ STEP_RATE_LOG_INTERVAL = 0.05
 
 @dataclasses.dataclass
 class SceneDescription:
-    """Describe one scene as it was authored: the options it was created with, and every entity and sensor added to it.
+    """Describe one scene as it was authored: its options, and every entity, sensor and light added to it.
 
-    Each entity and sensor stands as its own description (see 'EntityDescription' and 'SensorDescription'), so a scene
-    is created from this alone. A scene created from one is built by whoever loads it, with the environment layout they
-    ask for.
+    Each entity, sensor and light stands as its own description (see 'EntityDescription', 'SensorDescription' and
+    'LightDescription'), so a scene is created from this alone. A scene created from one is built by whoever loads it,
+    with the environment layout they ask for.
     """
 
     options: SceneOptions
     entities: list[EntityDescription] = dataclasses.field(default_factory=list)
     sensors: list[SensorDescription] = dataclasses.field(default_factory=list)
+    lights: list[LightDescription] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -133,9 +138,11 @@ class TrajectorySource(NamedTuple):
 
 
 def description_digest(desc: SceneDescription) -> str:
-    """Digest what a description states of the physics: its entities and every option group but the visual ones, which
-    'Scene.load' replaces. Two scenes sharing the digest allocate the same state, so a record of one restores into the
-    other. The Genesis version and sources are left out, so a record survives the code moving on.
+    """Digest what a description states of the physics.
+
+    The digest covers the entities, the sensors and every option group but the visual ones, which 'Scene.load' replaces.
+    It leaves the lights out as visual too. Two scenes sharing the digest allocate the same state, so a record of one
+    restores into the other. The Genesis version and sources are left out, so a record survives the code moving on.
 
     The digest exports the description in memory, meshes included, so a scene takes it on its first save or restore
     and keeps it, and a trajectory takes it once when opened.
@@ -148,7 +155,8 @@ def description_digest(desc: SceneDescription) -> str:
         "profiling": defaults.profiling,
     }
     buffer = io.BytesIO()
-    serialization.export(buffer, {"scene": dataclasses.replace(desc, options=desc.options.model_copy(update=visual))})
+    desc = dataclasses.replace(desc, options=desc.options.model_copy(update=visual), lights=[])
+    serialization.export(buffer, {"scene": desc})
     with zipfile.ZipFile(buffer) as archive:
         manifest = json.loads(archive.read(MANIFEST_NAME))
         arrays = np.load(io.BytesIO(archive.read(ARRAY_MEMBER)))
@@ -272,6 +280,10 @@ class Scene(BuildableMixin, RBC):
         # The part of the render context holding the markers drawn with 'draw_debug_*', set as the scene builds
         self._render_context: "SceneScopedRenderContext | None" = None
 
+        # Every light of the scene in the order it is declared, those of 'VisOptions.lights' first
+        self._lights = [Light(options.to_light()) for options in self.options.vis.lights or ()]
+        self._lights_data: Lights | None = None
+
         # visualizer
         self._visualizer = Visualizer(
             scene=self,
@@ -324,6 +336,7 @@ class Scene(BuildableMixin, RBC):
                 # simulator alive with the scene (see 'opt_in').
                 self._namespace = None
                 self._render_context = None
+                self._lights_data = None
 
                 # Reference cycles leave the Quadrants arrays of the simulator to a later garbage collection, which
                 # aborts the process if it runs on a thread without their CUDA context, e.g. the viewer render thread.
@@ -610,7 +623,10 @@ class Scene(BuildableMixin, RBC):
                 mesh, color, intensity, morph.pos, morph.quat, revert_dir, double_sided, cutoff
             )
 
-    @gs.assert_unbuilt
+    @overload
+    def add_light(self, options: LightOptions) -> Light: ...
+
+    @overload
     def add_light(
         self,
         pos: "np.typing.ArrayLike | None",
@@ -621,36 +637,79 @@ class Scene(BuildableMixin, RBC):
         castshadow: bool = True,
         cutoff: float = 45.0,
         attenuation: float = 0.0,
-    ):
+    ) -> None: ...
+
+    @gs.assert_unbuilt
+    def add_light(self, *args, **kwargs) -> Light | None:
         """
-        Add a light to the scene for batch renderer.
+        Add a light to every environment of the scene, which the rasterizer draws.
+
+        The light stands at the same pose in every environment, and its handle sets its color and its dimmer per
+        environment before the scene builds. The rasterizer draws the lights in the interactive viewer, the cameras of
+        the scene and the rasterizer camera sensors. The interactive viewer and the cameras showing the environments
+        side by side draw the shadows of point, spot and area lights in the first rendered environment alone (see
+        ``VisOptions.split_envs``). A scene declaring no light is lit by one white directional light.
+
+        The batch renderer takes lights of its own, which ``scene.add_light(pos, dir, ...)`` adds, returning no handle.
 
         Parameters
         ----------
+        options : gs.lights.LightOptions
+            The options of the light, such as ``gs.lights.PointLight``, its pose in the frame of each environment.
         pos : tuple of float, shape (3,)
-            The position of the light, specified as (x, y, z).
+            The position of a light of the batch renderer.
         dir : tuple of float, shape (3,)
-            The direction of the light, specified as (x, y, z).
-        color : tuple of float, shape (3,)
-            The color of the light, specified as (r, g, b).
-        intensity : float
-            The intensity of the light.
-        directional : bool
-            Whether the light is directional.
-        castshadow : bool
-            Whether the light casts shadows.
-        cutoff : float
-            The cutoff angle of the light in degrees. Range: (0.0, 90.0).
-        attenuation : float
-            The attenuation factor of the light.
-            Light intensity will attenuate by distance with (1 / (1 + attenuation * distance ^ 2))
-        """
-        if not isinstance(self.options.renderer, gs.renderers.BatchRenderer):
-            gs.raise_exception(
-                "This method is only supported by BatchRenderer. Please use 'add_mesh_light' when using RayTracer."
-            )
+            The direction of a light of the batch renderer.
+        color : tuple of float, shape (3,), optional
+            The color of a light of the batch renderer. Defaults to white.
+        intensity : float, optional
+            The intensity of a light of the batch renderer. Defaults to 1.
+        directional : bool, optional
+            Whether a light of the batch renderer is directional. Defaults to False.
+        castshadow : bool, optional
+            Whether a light of the batch renderer casts shadows. Defaults to True.
+        cutoff : float, optional
+            The cutoff angle of a light of the batch renderer in degrees, in (0, 90). Defaults to 45.
+        attenuation : float, optional
+            The attenuation factor of a light of the batch renderer, whose intensity falls with the distance as
+            1 / (1 + attenuation * distance^2). Defaults to 0.
 
-        self.visualizer.add_light(pos, dir, color, intensity, directional, castshadow, cutoff, attenuation)
+        Returns
+        -------
+        light : Light | None
+            The handle of the light, None for a light of the batch renderer.
+        """
+        options = args[0] if args else kwargs.get("options")
+        if isinstance(options, (gs.options.vis.DirectionalLight, gs.options.vis.PointLight, gs.options.vis.SpotLight)):
+            options = options.to_light()
+        if isinstance(options, LightOptions) and not isinstance(
+            options, (gs.lights.DirectionalLight, gs.lights.PointLight, gs.lights.SpotLight, gs.lights.AreaLight)
+        ):
+            gs.raise_exception(
+                f"'{type(options).__name__}' is a base class. Pass a concrete light such as "
+                "'gs.lights.DirectionalLight', 'gs.lights.PointLight', 'gs.lights.SpotLight' or 'gs.lights.AreaLight'."
+            )
+        if not isinstance(options, LightOptions):
+            if not isinstance(self.options.renderer, gs.renderers.BatchRenderer):
+                gs.raise_exception(
+                    "'scene.add_light(pos, dir, ...)' is specific to BatchRenderer. Use 'scene.add_light(options)' "
+                    "with the options of a light, such as 'gs.lights.DirectionalLight'."
+                )
+            self.visualizer.add_light(*args, **kwargs)
+            return None
+
+        if len(args) + len(kwargs) > 1:
+            gs.raise_exception("'scene.add_light(options)' takes the options of the light alone.")
+        if isinstance(self.options.renderer, gs.renderers.RayTracer):
+            gs.logger.warning(
+                "The interactive viewer, the debug cameras and the rasterizer camera sensors draw the lights of "
+                "'scene.add_light(options)', and the RayTracer cameras ignore them. Use 'scene.add_mesh_light' with "
+                "RayTracer."
+            )
+        light = Light(options)
+        self._lights.append(light)
+        self._desc.lights.append(light.desc)
+        return light
 
     @overload
     def add_sensor[SensorT: "Sensor"](self, options: "SensorOptions[SensorT]") -> SensorT: ...
@@ -1047,6 +1106,13 @@ class Scene(BuildableMixin, RBC):
                 center = (np.max(self.envs_offset, axis=0) + np.min(self.envs_offset, axis=0)) / 2.0
                 self.envs_offset -= center
 
+            # The deprecated 'VisOptions.lights=[]' asks for a scene without any light
+            lights = self._lights
+            if not lights and self.options.vis.lights is None:
+                lights = [Light(DEFAULT_LIGHT)]
+            # Built before the simulator so camera sensors building with it can read the lights
+            self._lights_data = build_lights(lights, n_envs)
+
             # The selectors resolved as the scene builds select among its entities
             with namespace(self._namespace), gs.indices.scope(self):
                 self._sim.build(n_envs)
@@ -1056,8 +1122,15 @@ class Scene(BuildableMixin, RBC):
 
             # Building the scene, its warmup step, visualizer, and recorders stay outside the rollout graph
             with torch.no_grad():
-                # reset state
-                self._reset()
+                # On a fresh reset the configuration invalidates the omitted warm starts. Sensors initialize their
+                # caches and sample their own calibration.
+                solvers = {
+                    type(system).__name__: system._boundary_items.save(initial=True)
+                    for system in (*self._sim.active_solvers, self._sim.coupler)
+                    if system.is_checkpointable
+                }
+                self._init_state = SimState(self, self._sim.cur_step_global, solvers)
+                self._restart()
 
                 gs.logger.info("Compiling simulation kernels...")
                 self._sim.step()
@@ -1069,8 +1142,7 @@ class Scene(BuildableMixin, RBC):
                         "manually following 'scene.build' and every call to 'scene.reset()', otherwise stepping will "
                         f"fail with: {e}"
                     )
-                self._sim.reset(self._init_state)
-                self._restart()
+                self._reset(self._init_state)
 
                 # visualizer
                 gs.logger.info("Building visualizer...")
@@ -1095,32 +1167,26 @@ class Scene(BuildableMixin, RBC):
         ----------
         state : SimState | None
             The state to reset the scene to. If None, the scene will be reset to its initial state.
-            If this is given, the scene's registerered initial state will be updated to this state.
+            A supplied state becomes the new initial state, including its warm starts and sensor readings.
         envs_idx : None | array_like, optional
             The indices of the environments. If None, all environments will be considered. Defaults to None.
         """
+        if state is not None and not isinstance(state, SimState):
+            gs.raise_exception("`state` must be a SimState object.")
+        self._sim._check_envs_idx(envs_idx)
         gs.logger.debug(f"Resetting Scene ~~~<{self._uid}>~~~.")
         # The recorders finish the run first: a reset of the whole scene records the state it leaves behind, and a file
         # rotated on reset ends with it.
         if envs_idx is None:
             self._recorder_manager.record(self._sim.cur_step_global)
         self._recorder_manager.reset(envs_idx)
-        self._reset(state, envs_idx=envs_idx)
+        self._reset(self._init_state if state is None else state, envs_idx=envs_idx)
+        if state is not None:
+            self._init_state = state
 
-    def _reset(self, state: SimState | None = None, *, envs_idx: IndexType | None = None, keep_init: bool = False):
+    def _reset(self, state: SimState, *, envs_idx: IndexType | None = None) -> None:
         with torch.no_grad():
-            if self._is_built:
-                if state is None:
-                    state = self._init_state
-                else:
-                    assert isinstance(state, SimState), "state must be a SimState object"
-                    # keep_init=True restores the state while leaving the registered init untouched, so a later bare
-                    # reset() still rewinds to the true initial state.
-                    if not keep_init:
-                        self._init_state = state
-                self._sim.reset(state, envs_idx)
-            else:
-                self._init_state = self._sim.get_state()
+            self._sim.reset(state, envs_idx)
             self._restart()
 
     def _restart(self, refresh_viewer=True):
@@ -1166,9 +1232,8 @@ class Scene(BuildableMixin, RBC):
         steps = self._sim.steps.clone()
         # The autograd nodes of the steps unroll the rollout within this backward pass (see genesis.grad.bridge).
         torch.autograd.backward(loss, *args, **kwargs)
-        # keep_init semantics: see _reset. Restoring the snapshot puts the physics back where the forward pass left
-        # it, and the clocks snapshotted above with it.
-        self._reset(snapshot, keep_init=True)
+        # Resume the same rollout without replacing the state registered by 'reset'
+        self._reset(snapshot)
         self._sim.steps.copy_(steps)
         return snapshot
 
@@ -1177,8 +1242,10 @@ class Scene(BuildableMixin, RBC):
         """
         Returns the current state of the scene, which 'reset' restores.
 
-        It holds what every solver steps from, as a copy outside of the autograd graph of a differentiable rollout. The
-        getters of the entities query the state with gradients.
+        This copy lives outside the autograd graph. It includes valid solver and coupler warm starts, delayed sensor
+        samples and the noise streams of checkpointable sensors. Reset restarts the clock in the selected environments
+        and keeps the current model parameters. Components with no checkpoint support run their usual reset.
+        Use a checkpoint to restore the clock and model too. For values with gradients, use the entity getters.
 
         Returns
         -------
@@ -1502,6 +1569,59 @@ class Scene(BuildableMixin, RBC):
         (poss,), is_shared = self._render_context.broadcast_to_envs((poss,), value_ndim=2, is_tiled=False)
         with self._visualizer.viewer_lock:
             return self._render_context.add(Points(poss, radius, tuple(color), is_shared=is_shared))
+
+    @gs.assert_built
+    def draw_debug_particles(
+        self,
+        entity: ParticleEntity,
+        particles_idx_local: IndexType,
+        radius: float | None = None,
+        color: UnitIntervalVec4Type = (1.0, 0.0, 0.0, 1.0),
+    ) -> Points:
+        """Follow a group of particles with colored spheres in the interactive viewer and debug cameras.
+
+        Each sphere follows the same particle in every environment and disappears while that particle is inactive.
+        Call once per color to track several groups together.
+
+        Parameters
+        ----------
+        entity : ParticleEntity
+            The entity whose particles to follow.
+        particles_idx_local : int or array_like
+            Indices of the particles within the entity.
+        radius : float | None, optional
+            Radius of each sphere. Defaults to the particle radius.
+        color : array_like, shape (4,), optional
+            Red, green, blue and opacity of the group. Defaults to opaque red.
+
+        Returns
+        -------
+        Points
+            The marker to pass to ``clear_debug_object`` to stop following the group.
+        """
+        if not isinstance(entity, ParticleEntity) or entity not in self.entities:
+            gs.raise_exception("Expected a particle entity of this scene.")
+        solver = entity.solver
+        if radius is None:
+            radius = solver.particle_radius
+        if not (radius > 0.0):
+            gs.raise_exception("The sphere radius must be positive.")
+        indices = sanitize_index(
+            particles_idx_local, expected_size=-1, max_size=entity.n_particles, dim=0, name="particles_idx_local"
+        )
+        if ((indices < 0) | (indices >= entity.n_particles)).any():
+            gs.raise_exception("Particle index out of range for this entity.")
+        (particles_idx,) = indices_to_mask(indices + entity.particle_start)
+        with self._visualizer.viewer_lock:
+            return self._render_context.add(
+                Points(
+                    pos=ArrayRef(solver._particles_pos, particles_idx),
+                    radius=radius,
+                    color=tuple(color),
+                    is_active=ArrayRef(solver._particles_is_active, particles_idx),
+                    invalidated_by={solver: (StateChange.GEOMETRY,)},
+                )
+            )
 
     @gs.assert_built
     def draw_debug_box(
@@ -1928,6 +2048,10 @@ class Scene(BuildableMixin, RBC):
             updates["renderer"] = renderer
         options = described.options.model_copy(update=updates)
         scene = cls(show_viewer=show_viewer, options=options)
+        for light_desc in described.lights:
+            light = Light(light_desc.options, light_desc.patches)
+            scene._lights.append(light)
+            scene._desc.lights.append(light.desc)
         # 'add_entity' would resolve a material and a surface the description already holds, and read the asset it
         # replaces.
         for desc in described.entities:
@@ -2181,6 +2305,12 @@ class Scene(BuildableMixin, RBC):
     def sensors(self) -> list["Sensor"]:
         """All the sensors in the scene."""
         return self._sim.sensors
+
+    def get_lights(self) -> Lights:
+        """Return the built lights of the scene."""
+        if self._lights_data is None:
+            gs.raise_exception("The lights exist from the build of the scene until its destruction.")
+        return self._lights_data
 
     @property
     def entity_names(self) -> tuple[str, ...]:

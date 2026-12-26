@@ -19,6 +19,7 @@ from genesis.engine.scene import SCENE_FORMAT, description_digest
 from genesis.engine.sensors.base_sensor import EntityAnchor, FieldSpec, LinkAnchor, Sensor, SensorArray
 from genesis.ext import urdfpy
 from genesis.recorders.trajectory import CHUNK_MAGIC, INFO_KEYFRAME_INTERVAL, TRAJECTORY_FORMAT, Trajectory
+from genesis.utils.assets import get_asset_path
 from genesis.utils.data import DataKind
 from genesis.utils.misc import get_assets_dir
 from genesis.utils.serialization import ARRAY_MEMBER, MANIFEST_NAME
@@ -84,7 +85,7 @@ def checkpoint_scene(mimic_hinges, requires_grad, show_viewer):
 @pytest.mark.parametrize("model_name", ["free_boxes_and_slider"])
 @pytest.mark.parametrize("n_envs", [0, pytest.param(2, marks=pytest.mark.required)])
 def test_export_and_load(
-    n_envs, xml_path, mimic_hinges, urdf_with_external_assets, xacro_robot, tmp_path, show_viewer, caplog
+    n_envs, xml_path, mimic_hinges, urdf_with_external_assets, xacro_robot, tmp_path, show_viewer, caplog, tol
 ):
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
@@ -95,6 +96,20 @@ def test_export_and_load(
             camera_lookat=(0.0, 0.0, 0.3),
         ),
         show_viewer=show_viewer,
+    )
+    light = scene.add_light(
+        gs.lights.DirectionalLight(),
+    )
+    light.set_dimmer(0.5, envs_idx=slice(np.int64(1), None) if n_envs else None)
+    light.set_color(gs.lights.Kelvin(2700.0), envs_idx=1 if n_envs else None)
+    scene.add_light(
+        gs.lights.AreaLight(
+            intensity=gs.lights.Lumen(100.0),
+            pos=(0.0, 0.0, 2.0),
+            shape=gs.lights.Disc(
+                radii=0.2,
+            ),
+        ),
     )
     scene.add_entity(
         gs.morphs.Plane(),
@@ -252,7 +267,7 @@ def test_export_and_load(
     stretched = scene.add_entity(
         spec=gs.entities.Rigid(
             morph=gs.morphs.Mesh(
-                file=Path(get_assets_dir()) / "meshes" / "sphere.obj",
+                file=Path(get_asset_path("meshes/sphere.obj")),
                 scale=(0.05, 0.1, 0.15),
                 pos=(60.0, 60.0, 1.0),
             ),
@@ -344,6 +359,7 @@ def test_export_and_load(
         stored = archive.read(MANIFEST_NAME).decode()
     assert str(tmp_path) not in stored
     assert str(get_assets_dir()) not in stored
+    assert str(Path(get_asset_path("meshes/sphere.obj")).parent) not in stored
     assert '"free_boxes_and_slider.xml"' in stored
     # An entity's creation uses the description its build resolved, and that description carries the geometry.
     # Genesis therefore reads the asset file once and never again.
@@ -357,6 +373,16 @@ def test_export_and_load(
     assert_equal(restored.options.rigid.dt, scene.options.rigid.dt)
     assert [entity.name for entity in restored.entities] == [entity.name for entity in scene.entities]
     assert [type(sensor) for sensor in restored.sensors] == [type(sensor) for sensor in scene.sensors]
+    restored_lights = restored.get_lights()
+    expected_warm = gs.lights.Kelvin(2700.0).rgb
+    assert_equal(restored_lights.dimmer[:, 0], (1.0, 0.5) if n_envs else 0.5)
+    assert_equal(restored_lights.color, scene.get_lights().color)
+    assert_allclose(
+        restored_lights.color[:, 0], ((1.0, 1.0, 1.0), expected_warm) if n_envs else (expected_warm,), tol=tol
+    )
+    assert isinstance(restored_lights.options[1], gs.lights.AreaLight)
+    assert isinstance(restored_lights.options[1].shape, gs.lights.Disc)
+    assert_equal(restored_lights.options[1].emission, scene.get_lights().options[1].emission)
     assert_equal(restored.entities[1].material.friction, box.material.friction)
     # A texture is drawn from its pixels, which travel, and the name of the image is all that is kept of its path.
     assert_equal(restored.entities[1].surface.diffuse_texture.image_array, box.surface.diffuse_texture.image_array)
@@ -1712,7 +1738,6 @@ def test_sensors_export_and_load(mimic_hinges, tmp_path, show_viewer):
             res=(16, 16),
             model="fisheye",
             lens=gs.options.FisheyeLens.equidistant((16, 16), 180.0),
-            lights=[{"pos": (0.0, 0.0, 2.0), "color": (1.0, 1.0, 1.0), "intensity": 2.0}],
         )
     )
 
@@ -1742,47 +1767,119 @@ def test_sensors_export_and_load(mimic_hinges, tmp_path, show_viewer):
 
 
 @pytest.mark.required
-def test_trajectory_restored_warm_start(tmp_path, show_viewer):
+def test_scene_state_replay(tmp_path, show_viewer, tol):
     scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=0.01,
+        ),
         vis_options=gs.options.VisOptions(
             debug=True,
         ),
         viewer_options=gs.options.ViewerOptions(
-            camera_pos=(0.264, -0.48, 0.316),
-            camera_lookat=(0.0, 0.0, 0.1),
+            camera_pos=(0.8, -1.0, 0.7),
+            camera_lookat=(0.15, 0.0, 0.2),
         ),
         show_viewer=show_viewer,
     )
     scene.add_entity(
-        gs.morphs.Plane(),
+        morph=gs.morphs.Plane(),
     )
     box = scene.add_entity(
-        gs.morphs.Box(
+        morph=gs.morphs.Box(
             pos=(0.0, 0.0, 0.099),
             size=(0.2, 0.2, 0.2),
         ),
     )
+    # A second box in free fall isolates the one-step force and its delayed measurement from the contact
+    free_box = scene.add_entity(
+        morph=gs.morphs.Box(
+            pos=(0.3, 0.0, 0.4),
+            size=(0.1, 0.1, 0.1),
+        ),
+        material=gs.materials.Rigid(
+            rho=1000.0,
+        ),
+    )
+    imu = free_box.add_sensor(
+        options=gs.sensors.IMU(
+            history_length=4,
+            delay=0.01,
+            jitter=0.005,
+            acc_noise=(0.1, 0.1, 0.1),
+            acc_random_walk=(0.05, 0.05, 0.05),
+        ),
+    )
     path = tmp_path / f"warm{TRAJECTORY_FORMAT}"
     scene.start_recording(
-        gs.recorders.TrajectoryFile(
+        rec_options=gs.recorders.TrajectoryFile(
             filename=str(path),
             mode="exact",
         ),
     )
     scene.build(n_envs=2)
     scene.step()
-    # Reset preserves the contact warm starts. Moving only the second box invalidates its own.
     state = scene.get_state()
-    scene.reset(state=state)
-    box.set_pos((0.0, 0.0, 0.0995), envs_idx=1)
+    imu_before = imu.read()
+
+    # A fresh reset must reproduce first contact while the other environment continues to settle
+    envs_mask = torch.tensor([True, False], device=gs.device)
+    first_velocity = box.get_dofs_velocity(envs_idx=0)
+    scene.reset(envs_idx=envs_mask)
+    scene.step()
+    assert_equal(box.get_dofs_velocity(envs_idx=0), first_velocity)
+    second_velocity = box.get_dofs_velocity(envs_idx=1)
+
+    # Even a long sequence of edits in one environment must preserve the other's contact warm starts
+    scene.reset(state)
+    for _ in range(40):
+        box.set_pos(pos=(0.0, 0.0, 0.0995), envs_idx=1)
+    free_box.apply_links_external_wrench(force=(1.0, 0.0, 0.0))
     scene.step()
     scene.stop_recording()
     qpos = box.get_qpos()
     velocity = box.get_dofs_velocity()
+    assert_equal(velocity[0], second_velocity[0])
+    # A force of 1 N on the 1 kg box acts for one step
+    speed = free_box.get_vel()[:, 0]
+    assert_allclose(speed, scene.dt, tol=tol)
+    imu_after = imu.read()
+    consumed = scene.get_state()
+    scene.step()
+    imu_next = imu.read()
 
-    # Start with the same mix of stale and fresh environments for the in-memory checkpoint.
-    scene.reset(state=state)
-    box.set_pos((0.0, 0.0, 0.0995), envs_idx=1)
+    # Capture the same edit before the force is consumed, then restore it after it has expired
+    scene.reset(state)
+    box.set_pos(pos=(0.0, 0.0, 0.0995), envs_idx=1)
+    free_box.apply_links_external_wrench(force=(1.0, 0.0, 0.0))
+    pending = scene.get_state()
+    scene.step()
+    scene.reset(pending)
+    scene.step()
+    assert_equal(box.get_qpos(), qpos)
+    assert_equal(box.get_dofs_velocity(), velocity)
+    assert_equal(free_box.get_vel()[:, 0], speed)
+
+    # Rewind only the first environment. Its delayed samples and noise stream must follow its own clock
+    scene.reset(pending, envs_idx=envs_mask)
+    for actual, saved, live in zip(imu.read(), imu_before, imu_after, strict=True):
+        assert_equal(actual[0], saved[0])
+        assert_equal(actual[1], live[1])
+    scene.step()
+    for actual, saved, live in zip(imu.read(), imu_after, imu_next, strict=True):
+        assert_equal(actual[0], saved[0])
+        assert_equal(actual[1], live[1])
+    assert_equal(free_box.get_vel()[:, 0], speed)
+
+    # The saved force has expired. Only the environment left untouched keeps the new force
+    free_box.apply_links_external_wrench(force=(1.0, 0.0, 0.0))
+    scene.reset(consumed, envs_idx=envs_mask)
+    scene.step()
+    assert_equal(free_box.get_vel()[:, 0], desired=torch.stack((speed[0], 2 * speed[1])))
+
+    # Rewinding the first environment must leave the edit in the second pending in the checkpoint.
+    scene.reset(state)
+    box.set_pos(pos=(0.0, 0.0, 0.0995), envs_idx=1)
+    scene.reset(state, envs_idx=envs_mask)
     checkpoint = scene.__getstate__()
     scene.__setstate__(checkpoint)
     scene.step()
@@ -1804,3 +1901,8 @@ def test_trajectory_restored_warm_start(tmp_path, show_viewer):
     replay_box = trajectory.scene.entities[1]
     assert_equal(replay_box.get_qpos(), qpos)
     assert_equal(replay_box.get_dofs_velocity(), velocity)
+
+    # The rebuilt scene has its own sensor storage
+    trajectory.scene.reset(state)
+    for actual, expected in zip(trajectory.scene.sensors[0].read(), imu_before, strict=True):
+        assert_equal(actual, expected)
